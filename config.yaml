@@ -22,7 +22,7 @@ data:
   # Pusty słownik {} = bez ważenia.
 
   #linker_type_weights: {PEG: 6, ALKYL: 2, CYCLIC: 0.8, LINEAR: 0.3}
-  linker_type_weights: {})
+  linker_type_weights: {}
 
   # Wykluczanie PROTAC-ów z ChEMBL w pretrainingu (wyciek do val/test fine-tuningu); flaga --exclude w data_prep ma pierwszeństwo:
   #   none  - bez wykluczania | exact - cząsteczki identyczne z PROTAC-ami z baz (datasets niżej)
