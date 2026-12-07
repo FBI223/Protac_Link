@@ -14,10 +14,16 @@ data:
   max_linker_atoms: 30          # obowiązuje też w fine-tuningu (linkery spoza zakresu są odrzucane)
   token_dropout: 0.1            # ułamek przykładów, w których KAŻDY token sterujący ([L_n], [LINK_x], [SPAN_n], [E3_x], [TGT_x]) jest
                                 # zastępowany wariantem AUTO/ANY (pretraining i train fine-tuningu); model uczy się też wejścia bez wskazówek
-  # Wagi typów linkera w pretreningu (data_prep): >1 = tyle razy więcej cięć danego typu, <1 = losowe odrzucanie części cięć.
-  # Cel: rozkład typów w pretreningu bliższy PROTAC-om (ChEMBL ma za dużo linkerów liniowych i za mało PEG; dystans TV ok. 0.32).
-  # Sprawdzenie efektu: compare_distributions.py i dataset_stats.py po ponownym data_prep. Pusty słownik = bez ważenia.
-  linker_type_weights: {PEG: 6, ALKYL: 2, CYCLIC: 0.8, LINEAR: 0.3}
+  # Wagi typów linkera w pretreningu (data_prep). Waga < 1 = tyle cięć danego typu zostaje (reszta losowo odrzucona).
+  # Waga > 1 = (waga - 1) dodatkowych losowych zapisów SMILES kotwic tego samego cięcia, więc to NIE jest dokładny mnożnik liczby wierszy:
+  # przy num_augmentations = 1 wiersze na cięcie rosną z 2 do 2 + (waga - 1), czyli PEG 6 daje ok. 3,5x, ALKYL 2 daje 1,5x.
+  # Cel: rozkład typów w pretreningu bliższy PROTAC-om (ChEMBL ma za dużo linkerów liniowych i za mało PEG; TV bez wag ok. 0.28-0.32).
+  # Szacunek dla tych wag: TV ok. 0.09. Sprawdzenie: compare_distributions.py (liczy na train fine-tuningu) po ponownym data_prep.
+  # Pusty słownik {} = bez ważenia.
+
+  #linker_type_weights: {PEG: 6, ALKYL: 2, CYCLIC: 0.8, LINEAR: 0.3}
+  linker_type_weights: {})
+
   # Wykluczanie PROTAC-ów z ChEMBL w pretrainingu (wyciek do val/test fine-tuningu); flaga --exclude w data_prep ma pierwszeństwo:
   #   none  - bez wykluczania | exact - cząsteczki identyczne z PROTAC-ami z baz (datasets niżej)
   #   like  - exact + cząsteczki podobne do PROTAC-ów (motyw ligandu E3: glutarimid/hydroksyprolina, >= 40 atomów)

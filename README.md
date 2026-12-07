@@ -103,8 +103,9 @@ Zgodność z `[SPAN_n]` mierzy metryka `span_ok` (wchodzi do `all_ok`); ablacja 
 **Dwa zabiegi przeciw przeuczeniu i niedopasowaniu pretrainingu do zadania:**
 - *Augmentacja SMILES w fine-tuningu* (`training.finetune.augment_smiles`, domyślnie `true`): w każdej epoce warhead i ligand E3 w wejściu
   mają inną, losową notację SMILES (jak w Link-INVENT); target i walidacja/test zostają kanoniczne. Wariant `no_augment` w ablacji sprawdza, ile to daje.
-- *Wagi typów linkera w pretreningu* (`data.linker_type_weights`, np. PEG ×6, ALKYL ×2, CYCLIC ×0,8, LINEAR ×0,3): ChEMBL ma za dużo
-  linkerów liniowych i za mało PEG względem PROTAC-ów (odległość TV typów ok. 0,32). Efekt sprawdzisz w `compare_distributions` i `dataset_stats`.
+- *Wagi typów linkera w pretreningu* (`data.linker_type_weights`, domyślnie PEG 6, ALKYL 2, CYCLIC 0,8, LINEAR 0,3): ChEMBL ma za dużo
+  linkerów liniowych i za mało PEG względem PROTAC-ów (odległość TV typów ok. 0,28-0,32). Waga < 1 zostawia tyle cięć, waga > 1 dodaje (waga - 1) zapisów SMILES
+  tego samego cięcia (to nie jest dokładny mnożnik: PEG 6 daje ok. 3,5x wierszy). Szacunek TV po ważeniu: ok. 0,09. Efekt sprawdzisz w `compare_distributions`.
 
 **Jakość chemiczna linkerów** (obok poprawności): średnia SA score (niżej = łatwiejsza synteza), odsetek PAINS, udział wiązań rotowalnych,
 liczba donorów wodoru; dla każdej metryki jest też wartość referencyjna `ref_*` z linkerów z bazy (`test_sa_mean` vs `test_ref_sa_mean` itd.).
