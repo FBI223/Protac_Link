@@ -34,6 +34,17 @@ def canon(smiles):
     return no_stereo(m) if m is not None else None
 
 
+def random_smiles(smiles, rng):
+    """Losowa (niekanoniczna) notacja tej samej cząsteczki: kolejność atomów mieszana generatorem numpy `rng`.
+    Stereochemia zostaje, jeśli była w wejściu; niepoprawny SMILES wraca bez zmian."""
+    m = mol_or_none(smiles)
+    if m is None:
+        return smiles
+    shuffled = Chem.RenumberAtoms(m, rng.permutation(m.GetNumAtoms()).tolist())
+    stereo = any(c in smiles for c in "@/\\")
+    return Chem.MolToSmiles(shuffled, canonical=False, isomericSmiles=stereo)
+
+
 def heavy_atoms(smiles):
     """Liczba ciężkich atomów (z '*'), -1 dla niepoprawnego SMILES."""
     m = mol_or_none(smiles)

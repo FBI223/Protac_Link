@@ -3,18 +3,23 @@ Wspólne narzędzia treningu (pretrain.py, finetune.py, analysis/ablation.py):
  - batch_plan, resolve_count: podział batcha na kartę + akumulację, wybór liczby/ułamka danych,
  - BucketSampler / LengthBucketTrainer: batche z przykładów o podobnej długości (mniej paddingu = mniej pamięci i czasu),
  - load_tokenizer, make_preprocess, tokenize_dataset: tokenizacja par (input, target) bez obcinania,
+ - AugmentedDataset, build_train_dataset: zbiór treningowy z losową notacją SMILES warheadu i E3 w każdej epoce,
  - make_collator, make_training_args: wspólne ustawienia Trainera,
  - md_table, df_to_md: tabele Markdown do raportów (zdefiniowane w common/markdown.py).
 """
 import gc
+import math
+import os
 
 import numpy as np
 import torch
 from datasets import Features, Sequence, Value
-from torch.utils.data import Sampler
+from torch.utils.data import Dataset, Sampler
 from transformers import DataCollatorForSeq2Seq, PreTrainedTokenizerFast, Trainer, TrainingArguments
 
+from protac_link.common.chem import random_smiles
 from protac_link.common.config import tokenizer_dir
+from protac_link.common.protac_format import split_input
 from protac_link.common.markdown import df_to_md, md_table  # noqa: F401  (re-eksport: importują stąd finetune/ablation)
 
 USE_CUDA = torch.cuda.is_available()
@@ -43,7 +48,8 @@ def resolve_count(value, total):
 def molecule_margin(config):
     """Maksymalna liczba kolejnych wierszy pliku pretrainingu pochodzących z jednej cząsteczki (data_prep: cięcia x warianty)."""
     d = config["data"]
-    return int(d.get("max_combos_per_molecule", 10)) * (1 + int(d.get("num_augmentations", 1)))
+    extra = max([0] + [math.ceil(float(w)) - 1 for w in (d.get("linker_type_weights") or {}).values()])   # dodatkowe warianty cięcia (ważenie typów)
+    return int(d.get("max_combos_per_molecule", 10)) * (1 + int(d.get("num_augmentations", 1)) + extra)
 
 
 def split_by_molecule(n, n_eval, n_train, seed, margin, block=1000):
@@ -103,7 +109,9 @@ def free_memory():
 # Batchowanie po długości
 # ----------------------------------------------------------------------
 def get_lengths(ds, column="length"):
-    """Kolumna z długościami jako tablica numpy (szybka ścieżka przez arrow)."""
+    """Kolumna z długościami jako tablica numpy (szybka ścieżka przez arrow; AugmentedDataset ma je gotowe)."""
+    if hasattr(ds, "lengths"):
+        return ds.lengths
     if getattr(ds, "_indices", None) is None:
         return ds.data.column(column).to_numpy().astype(np.int32)
     return np.asarray(ds[column], dtype=np.int32)
@@ -172,11 +180,12 @@ def load_tokenizer(name):
     return tok
 
 
-def make_preprocess(tokenizer, max_in=127, max_tgt=127):
+def make_preprocess(tokenizer, max_in=127, max_tgt=127, keep_text=False):
     """
     Zwraca (add_eos, funkcja_map). Przykłady dłuższe niż limity NIE są obcinane (obcięta kotwica psuje parę
-    wejście-target), tylko oznaczane length = -1 i odrzucane przez drop_too_long().
+    wejście-target), tylko oznaczane length = -1 i odrzucane przez tokenize_dataset().
     Limity: wejście (bez eos) max_in, target (bez eos) max_tgt.
+    keep_text=True: w wyniku zostają też kolumny `input` i `target` (tekst) - potrzebuje ich AugmentedDataset.
     """
     eos_id = tokenizer.eos_token_id
 
@@ -190,12 +199,15 @@ def make_preprocess(tokenizer, max_in=127, max_tgt=127):
         bad = [len(a) > max_in + 1 or len(b) > max_tgt + 1 for a, b in zip(in_ids, lab_ids)]
         in_ids = [[eos_id] if x else a for a, x in zip(in_ids, bad)]
         lab_ids = [[eos_id] if x else b for b, x in zip(lab_ids, bad)]
-        return {
+        out = {
             "input_ids": in_ids,
             "attention_mask": [[1] * len(a) for a in in_ids],
             "labels": lab_ids,
             "length": [-1 if x else len(a) + len(b) for a, b, x in zip(in_ids, lab_ids, bad)],
         }
+        if keep_text:
+            out.update(input=list(examples["input"]), target=list(examples["target"]))
+        return out
 
     return add_eos, seq2seq
 
@@ -205,9 +217,14 @@ _FEATURES = Features({"input_ids": Sequence(Value("int32")), "attention_mask": S
                       "labels": Sequence(Value("int32")), "length": Value("int32")})
 
 
-def tokenize_dataset(raw, process_fn, num_proc, name):
-    """Tokenizacja zbioru z kolumnami input/target + odrzucenie zbyt długich przykładów (z raportem)."""
-    ds = raw.map(process_fn, batched=True, remove_columns=raw.column_names, features=_FEATURES,
+_FEATURES_TEXT = Features({**_FEATURES, "input": Value("string"), "target": Value("string")})
+
+
+def tokenize_dataset(raw, process_fn, num_proc, name, keep_text=False):
+    """Tokenizacja zbioru z kolumnami input/target + odrzucenie zbyt długich przykładów (z raportem).
+    keep_text musi się zgadzać z make_preprocess(keep_text=...)."""
+    ds = raw.map(process_fn, batched=True, remove_columns=raw.column_names,
+                 features=_FEATURES_TEXT if keep_text else _FEATURES,
                  num_proc=num_proc if len(raw) > 5000 else 1, desc=f"Tokenizacja {name}")
     lengths = get_lengths(ds)          # length == -1 oznacza przykład ponad limit (patrz make_preprocess)
     bad = int((lengths < 0).sum())
@@ -216,6 +233,58 @@ def tokenize_dataset(raw, process_fn, num_proc, name):
     print(f"[{name}] odrzucono za długich: {bad:,} z {len(lengths):,} ({100 * bad / max(len(lengths), 1):.2f}%) "
           f"- zamiast obcinać; limity ustawiasz w config.yaml (max_input_tokens itd.)")
     return ds
+
+
+# ----------------------------------------------------------------------
+# Augmentacja SMILES w treningu (fine-tuning)
+# ----------------------------------------------------------------------
+class AugmentedDataset(Dataset):
+    """
+    Zbiór treningowy, w którym warhead i ligand E3 w WEJŚCIU dostają w każdym pobraniu przykładu losową notację SMILES
+    (ta sama cząsteczka, inna kolejność atomów); target (linker) i tokeny sterujące zostają bez zmian. Model w każdej epoce widzi
+    więc te same pary w innej postaci i mniej zapamiętuje konkretny zapis (to samo robi Link-INVENT). Walidacja i test zostają
+    kanoniczne. Zbyt długi wariant (ponad limit tokenów) jest zastępowany kanonicznym.
+    `ds` pochodzi z tokenize_dataset(..., keep_text=True); `.lengths` (kanoniczne) służą do grupowania batchy po długości.
+    """
+
+    def __init__(self, ds, tokenizer, max_in, seed=0):
+        self.tok, self.max_in, self.seed = tokenizer, int(max_in), int(seed)
+        self.eos = tokenizer.eos_token_id
+        self.inputs, self.in_ids, self.labels = ds["input"], ds["input_ids"], ds["labels"]
+        self.lengths = get_lengths(ds)
+        self._rng = self._rng_pid = None
+
+    def __len__(self):
+        return len(self.inputs)
+
+    def _generator(self):
+        # własny generator na proces: workery dataloadera są kopiami procesu głównego, więc pid odróżnia ich strumienie losowe
+        if self._rng_pid != os.getpid():
+            self._rng, self._rng_pid = np.random.default_rng([self.seed, os.getpid()]), os.getpid()
+        return self._rng
+
+    def randomize(self, inp):
+        """Wejście modelu z losowymi zapisami SMILES warheadu i E3 (inne tokeny bez zmian); bez <SEP> zwraca wejście."""
+        cond, warhead, e3 = split_input(inp)
+        if warhead is None:
+            return inp
+        rng = self._generator()
+        return " ".join(cond + [random_smiles(warhead, rng)]) + f" <SEP> {random_smiles(e3, rng)}"
+
+    def __getitem__(self, i):
+        ids = self.tok(self.randomize(self.inputs[i]))["input_ids"]
+        if not ids or ids[-1] != self.eos:
+            ids = list(ids) + [self.eos]
+        if len(ids) > self.max_in + 1:                      # wariant za długi: wracamy do kanonicznego
+            ids = self.in_ids[i]
+        return {"input_ids": ids, "attention_mask": [1] * len(ids), "labels": self.labels[i]}
+
+
+def build_train_dataset(raw, tokenizer, max_in, max_tgt, num_proc, name, augment, seed=0):
+    """Zbiór treningowy z kolumnami input/target: z augmentacją SMILES (AugmentedDataset) albo zwykły, tokenizowany jednorazowo."""
+    _, process_fn = make_preprocess(tokenizer, max_in, max_tgt, keep_text=augment)
+    ds = tokenize_dataset(raw, process_fn, num_proc, name, keep_text=augment)
+    return AugmentedDataset(ds, tokenizer, max_in, seed) if augment else ds
 
 
 def check_position_limits(model, model_type, max_in, max_tgt):

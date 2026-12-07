@@ -85,18 +85,29 @@ Kolejność zależności: `convert_databases` → `data_prep` (potrzebuje `unifi
 ## Format danych i tokeny
 
 ```
-pretraining:  [L_9] [LINK_PEG] kotwica1* <SEP> kotwica2*                      ->  *linker*
-fine-tuning:  [L_9] [LINK_PEG] [E3_CRBN] [TGT_KINASE] warhead* <SEP> E3*      ->  *linker*
+pretraining:  [L_9] [LINK_PEG] [SPAN_6] kotwica1* <SEP> kotwica2*                      ->  *linker*
+fine-tuning:  [L_9] [LINK_PEG] [SPAN_6] [E3_CRBN] [TGT_KINASE] warhead* <SEP> E3*      ->  *linker*
 ```
 
 | Token | Znaczenie | Gdzie |
 |---|---|---|
 | `[L_n]`, `[L_AUTO]` | liczba ciężkich atomów linkera bez `*` (4–30); AUTO = dowolna | pretraining i fine-tuning |
 | `[LINK_x]` | typ linkera: `PEG`, `ALKYL`, `CYCLIC`, `LINEAR` (AUTO = dowolny) | pretraining i fine-tuning |
+| `[SPAN_n]`, `[SPAN_AUTO]` | rozpiętość = liczba wiązań między dwoma punktami przyłączenia `*` (efektywna długość: pierścień skraca drogę, więc linker o tej samej liczbie atomów może mieć inną rozpiętość; maks. 32) | pretraining i fine-tuning |
 | `[E3_x]` | klasa ligazy: `CRBN`, `VHL`, `IAP`, `MDM2`, `OTHER`, `ANY` | tylko fine-tuning |
 | `[TGT_x]` | klasa celu: `KINASE`, `NUCLEAR`, `EPIGENETIC`, `BCL2`, `RAS_TF`, `OTHER`, `ANY` | tylko fine-tuning |
 
-W zbiorze train każdy token jest losowo (10%) zastępowany wariantem `AUTO`/`ANY`, więc model działa też bez wskazówek.
+W zbiorze train każdy token jest losowo (10%, niezależnie) zastępowany wariantem `AUTO`/`ANY`, więc model działa też bez wskazówek.
+Zgodność z `[SPAN_n]` mierzy metryka `span_ok` (wchodzi do `all_ok`); ablacja ma wariant `no_span` (ile daje ten token).
+
+**Dwa zabiegi przeciw przeuczeniu i niedopasowaniu pretrainingu do zadania:**
+- *Augmentacja SMILES w fine-tuningu* (`training.finetune.augment_smiles`, domyślnie `true`): w każdej epoce warhead i ligand E3 w wejściu
+  mają inną, losową notację SMILES (jak w Link-INVENT); target i walidacja/test zostają kanoniczne. Wariant `no_augment` w ablacji sprawdza, ile to daje.
+- *Wagi typów linkera w pretreningu* (`data.linker_type_weights`, np. PEG ×6, ALKYL ×2, CYCLIC ×0,8, LINEAR ×0,3): ChEMBL ma za dużo
+  linkerów liniowych i za mało PEG względem PROTAC-ów (odległość TV typów ok. 0,32). Efekt sprawdzisz w `compare_distributions` i `dataset_stats`.
+
+**Jakość chemiczna linkerów** (obok poprawności): średnia SA score (niżej = łatwiejsza synteza), odsetek PAINS, udział wiązań rotowalnych,
+liczba donorów wodoru; dla każdej metryki jest też wartość referencyjna `ref_*` z linkerów z bazy (`test_sa_mean` vs `test_ref_sa_mean` itd.).
 Reguły typu linkera (kolejność ma znaczenie): `PEG` – jednostka `CH2-CH2-O-C` poza pierścieniem; `ALKYL` – co najmniej trzy
 kolejne nieobręczowe `CH2`; `CYCLIC` – dowolny pierścień; `LINEAR` – reszta. Wszystko jest w
 [protac_link/common/protac_format.py](protac_link/common/protac_format.py).
@@ -108,7 +119,7 @@ kolejne nieobręczowe `CH2`; `CYCLIC` – dowolny pierścień; `LINEAR` – resz
 **Uwaga: liczby poniżej pochodzą ze starego przebiegu (7.12.2026) i są NIEAKTUALNE.** Od tamtej pory poprawiono: split `target` (grupowanie białek
 i wybór układu grup), klasę `BCL2` (BCL6 był w niej błędnie), próbki val/test do generacji (losowe zamiast pierwszych N wierszy), zbiór eval
 w pretrainingu (bloki cząsteczek rozłączne z train), harmonogram LR przy early stoppingu, metryki `exact_any`/`exact_ceiling`/`top5_any`
-i automatyczny wybór LR w ablacji (z wyników `finetune`). Uprościliśmy też config: jedno `data.exclude` (none/exact/like), jeden `data.token_dropout`,
+i automatyczny wybór LR w ablacji (z wyników `finetune`), nowy token `[SPAN_n]`, augmentację SMILES, wagi typów linkera i metryki jakości chemicznej. Uprościliśmy też config: jedno `data.exclude` (none/exact/like), jeden `data.token_dropout`,
 parametry uczenia tylko w `training.finetune`/`training.pretraining`. Żeby mieć porównywalne i czyste wyniki, powtórz: `data_prep` → `prepare_finetune_data` → `build_tokenizers`
 → `pretrain` → `finetune` → `ablation` (stare katalogi wyników przenieś najpierw w inne miejsce).
 
@@ -118,7 +129,7 @@ parametry uczenia tylko w `training.finetune`/`training.pretraining`. Żeby mie�
   pretraining BART i T5, fine-tuning ze splitem `target` (nowe białka docelowe), ablacja BART (3 ziarna).
 - Wynik STAREGO fine-tuningu (split `target` sprzed poprawki, [finetuned_models_target/summary.md](finetuned_models_target/summary.md)): najlepszy
   `bart_bpe_ft_lr1e-05`, val loss 1,03, na teście 100% poprawnych linkerów, 95,8% poprawnych i zgodnych z `[L_n]`,
-  `[LINK_x]` oraz możliwych do wstawienia między warhead i E3; dokładne odtworzenie linkera z bazy 28,6% (top-5: 54%).
+  `[LINK_x]` (bez `[SPAN_n]`, którego wtedy nie było) oraz możliwych do wstawienia między warhead i E3; dokładne odtworzenie linkera z bazy 28,6% (top-5: 54%).
   (W starym przebiegu T5 był gorszy: `all_ok` 90,4%; ten kod usunięto.)
 
 ## Dlaczego tak (zasady projektu)

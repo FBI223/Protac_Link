@@ -2,7 +2,7 @@
 Przygotowanie danych do fine-tuningu: łączenie baz PROTAC (DATASETS/unified/*.csv), deduplikacja, tokeny warunkujące
 i split CHEMICZNY lub BIOLOGICZNY z raportem przecieków.
 
-Format:  [L_<n>] [LINK_<typ>] [E3_<klasa>] [TGT_<klasa>] <warhead z *> <SEP> <ligand E3 z *>   ->   linker z dwoma *
+Format:  [L_<n>] [LINK_<typ>] [SPAN_<n>] [E3_<klasa>] [TGT_<klasa>] <warhead z *> <SEP> <ligand E3 z *>   ->   linker z dwoma *
 (reguły tokenów w common/protac_format.py, parametry w config.yaml -> data.finetune_*)
 
 Uruchomienie (z korzenia projektu):  python -m protac_link.data.prepare_finetune_data
@@ -20,7 +20,7 @@ from rdkit.Chem.Scaffolds import MurckoScaffold
 
 from protac_link.common.chem import mol_or_none, n_dummies, no_stereo, strip_dummies
 from protac_link.common.config import abspath, load_config
-from protac_link.common.protac_format import build_input, e3_class, linker_type, target_class
+from protac_link.common.protac_format import build_input, e3_class, linker_span, linker_type, target_class
 
 # Strategie splitu: klucz = kolumna grupująca (grupa trafia w całości do jednego zbioru)
 CHEMICAL = {"pair": "key_pair", "linker": "key_linker", "warhead": "key_warhead", "warhead_scaffold": "key_warhead_scaffold"}
@@ -32,7 +32,7 @@ ALL_STRATEGIES = ["random"] + list(ALL_KEYS)
 ALLOWED_ATOMS = {"H", "B", "C", "N", "O", "F", "Si", "P", "S", "Cl", "Se", "Br", "I"}
 REQUIRED_COLS = ["warhead_smiles", "e3_smiles", "linker_smiles", "protac_smiles"]
 OPTIONAL_COLS = ["target_name", "e3_ligase", "target_uniprot"]
-OUTPUT_COLS = ["input", "target", "protac_smiles", "linker_len", "linker_type", "e3_class", "warhead_type",
+OUTPUT_COLS = ["input", "target", "protac_smiles", "linker_len", "linker_span", "linker_type", "e3_class", "warhead_type",
                "target_name", "target_uniprot", "source", "split"]
 
 
@@ -277,7 +277,7 @@ def load_rows(files, min_l, max_l):
             e3_cls = e3_class(e_smi, label=r.e3_ligase)
             rows.append({
                 "warhead": w_smi, "e3": e_smi, "target": l_smi, "protac_smiles": Chem.MolToSmiles(P),
-                "linker_len": l_len, "linker_type": linker_type(l_smi), "e3_class": e3_cls,
+                "linker_len": l_len, "linker_span": linker_span(l_smi), "linker_type": linker_type(l_smi), "e3_class": e3_cls,
                 "target_name": tname, "target_uniprot": clean_text(r.target_uniprot, upper=True),
                 "warhead_type": target_class(tname), "source": os.path.basename(path),
                 "key_warhead": no_stereo(w_m), "key_linker": no_stereo(l_mol),
@@ -315,7 +315,7 @@ def build_inputs(final, p_drop, seed):
     rng = np.random.default_rng(seed)
     inputs = []                      # wejścia modelu w kolejności wierszy tabeli
     for r in final.itertuples(index=False):
-        link, e3, tgt, length = r.linker_type, r.e3_class, r.warhead_type, None
+        link, e3, tgt, length, span = r.linker_type, r.e3_class, r.warhead_type, None, r.linker_span
         if r.split == "train":          # val i test zostają z pełnymi tokenami, żeby ocena była porównywalna
             if rng.random() < p_drop:
                 link = "AUTO"
@@ -325,7 +325,9 @@ def build_inputs(final, p_drop, seed):
                 tgt = "ANY"
             if rng.random() < p_drop:
                 length = "AUTO"
-        inputs.append(build_input(r.linker_len, r.warhead, r.e3, link, e3, length, tgt))
+            if rng.random() < p_drop:
+                span = "AUTO"
+        inputs.append(build_input(r.linker_len, r.warhead, r.e3, link, e3, length, tgt, span))
     return inputs
 
 

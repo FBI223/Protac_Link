@@ -21,7 +21,7 @@ Zamienia surowe bazy i ChEMBL na pliki, na których uczą się modele. Kolejnoś
 - `convert_databases.py` – czytniki baz o różnych formatach (xlsx/csv/txt/parquet) → wspólny format; rozkład równolegle,
   z limitem czasu na cząsteczkę (SIGALRM, dlatego Linux).
 - `data_prep.py` – pretraining (wykluczanie PROTAC-ów z ChEMBL wg `data.exclude` w config.yaml, domyślnie `like`: `exact` = cząsteczki identyczne z PROTAC-ami z baz, `like` = exact + cząsteczki z motywem ligandu E3 i >= 40 atomów, `none` = bez wykluczania; flaga `--exclude` ma pierwszeństwo): każdą cząsteczkę ChEMBL tnie w 2 miejscach na `kotwica1 – linker – kotwica2`; wejście ma losowe
-  warianty SMILES kotwic (augmentacja), cel jest zawsze kanoniczny; długość linkera 4–30; ok. 10% `[L_AUTO]` i `[LINK_AUTO]`.
+  warianty SMILES kotwic (augmentacja), cel jest zawsze kanoniczny; długość linkera 4–30; ok. 10% `[L_AUTO]`, `[LINK_AUTO]` i `[SPAN_AUTO]` (niezależnie); wagi typów linkera (`data.linker_type_weights`): typ z wagą >1 dostaje dodatkowe warianty wejścia (więcej wierszy), z wagą <1 część cięć jest losowo odrzucana.
 - `prepare_finetune_data.py` – łączy bazy, deduplikuje, dodaje tokeny sterujące (rzadkie kategorie < `min_token_count` łączy w
   `OTHER`/`AUTO`) i dzieli dane strategią z `config.yaml` (`pair`, `linker`, `warhead`, `warhead_scaffold`, `target`, `e3`,
   `random`); wypisuje raport przecieków między train, val i test.

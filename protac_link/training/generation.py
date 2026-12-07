@@ -5,9 +5,12 @@ Metryki jednego wygenerowanego linkera (check_sample):
   valid     - poprawny SMILES z dokładnie dwoma punktami przyłączenia '*'
   len_ok    - liczba ciężkich atomów zgodna z [L_n] z wejścia (tylko gdy wejście ma jawną długość)
   type_ok   - typ linkera zgodny z [LINK_x] z wejścia (tylko gdy wejście ma jawny typ)
+  span_ok   - liczba wiązań między punktami przyłączenia zgodna z [SPAN_n] z wejścia (tylko gdy wejście ma jawną wartość)
   asm       - linker da się wstawić między warhead i ligand E3 tak, żeby powstała poprawna cząsteczka
-  all_ok    - valid + asm + zgodność z długością i typem
+  all_ok    - valid + asm + zgodność z długością, typem i [SPAN_n]
   novel     - linkera nie ma w zbiorze train
+  sa, rot_ratio, hbd, pains - jakość chemiczna (common/props.py): SA score, udział wiązań rotowalnych, donory H linkera i filtr PAINS
+                              złożonego PROTAC-a; raportowane jako średnie obok wartości dla prawdziwych linkerów (ref_*)
 
 Dla zbiorów, w których to samo wejście (warhead + E3) ma kilka różnych poprawnych linkerów (seria SAR), `exact` (jeden wzorzec)
 ma sufit poniżej 100%, więc raportujemy też:
@@ -22,10 +25,11 @@ import torch
 
 from protac_link.common.assemble import assemble
 from protac_link.common.chem import canon, mol_or_none, n_dummies, no_stereo
-from protac_link.common.protac_format import linker_type
+from protac_link.common.props import is_pains, linker_props
+from protac_link.common.protac_format import linker_span, linker_type
 from protac_link.training.train_utils import USE_CUDA
 
-COND_TOKEN = re.compile(r"^\[(L_|LINK_|E3_|TGT_)")
+COND_TOKEN = re.compile(r"^\[(L_|LINK_|SPAN_|E3_|TGT_)")
 
 
 # ----------------------------------------------------------------------
@@ -47,6 +51,15 @@ def parse_input(inp):
         i = rest.index("<SEP>")
         return length, ltype, " ".join(rest[:i]), " ".join(rest[i + 1:])
     return length, ltype, None, None
+
+
+def parse_span(inp):
+    """Wymagana liczba wiązań między punktami przyłączenia z [SPAN_n] albo None ([SPAN_AUTO] lub brak tokenu)."""
+    for t in inp.split():
+        m = re.fullmatch(r"\[SPAN_(\d+)\]", t)
+        if m:
+            return int(m.group(1))
+    return None
 
 
 @lru_cache(maxsize=8192)
@@ -114,11 +127,28 @@ def check_sample(inp, pred, train_linkers):
     valid = mol is not None and n_dummies(mol) == 2
     len_ok = None if length is None else bool(valid and mol.GetNumHeavyAtoms() == length)
     type_ok = None if ltype is None else bool(valid and linker_type(pred) == ltype)
-    asm = bool(valid and warhead and e3 and assemble_ok(warhead, e3, pred))
+    span = parse_span(inp)
+    span_ok = None if span is None else bool(valid and linker_span(mol) == span)
+    asm_mol = assemble(_cached_mol(warhead), _cached_mol(e3), mol) if valid and warhead and e3 else None
+    asm = asm_mol is not None
     c = no_stereo(mol) if valid else None
-    return {"valid": valid, "canon": c, "len_ok": len_ok, "type_ok": type_ok, "asm": asm,
-            "all_ok": valid and asm and len_ok is not False and type_ok is not False,
-            "novel": valid and c not in train_linkers}
+    props = linker_props(mol) if valid else None
+    return {"valid": valid, "canon": c, "len_ok": len_ok, "type_ok": type_ok, "span_ok": span_ok, "asm": asm,
+            "all_ok": valid and asm and len_ok is not False and type_ok is not False and span_ok is not False,
+            "novel": valid and c not in train_linkers,
+            "pains": is_pains(asm_mol) if asm else None,
+            "sa": props["sa"] if props else None, "rot_ratio": props["rot_ratio"] if props else None,
+            "hbd": props["hbd"] if props else None}
+
+
+def quality_means(checks, prefix=""):
+    """Średnie jakości chemicznej (SA, elastyczność, donory H) i odsetek PAINS wśród ocenionych próbek (pomija brakujące wartości)."""
+    out = {}
+    for k in ("sa", "rot_ratio", "hbd"):
+        vals = [c[k] for c in checks if c[k] is not None]
+        out[f"{prefix}{k}_mean"] = float(np.mean(vals)) if vals else float("nan")
+    out[f"{prefix}pains"] = pct(c["pains"] for c in checks if c["pains"] is not None)
+    return out
 
 
 def random_subset(n, m, seed=0):
@@ -178,11 +208,15 @@ def evaluate_generation(model, tokenizer, rows, add_eos, max_in, train_linkers, 
     out["exact_ceiling"] = 100.0 * ceiling
     out["len_ok"] = pct(c["len_ok"] for c in checks if c["len_ok"] is not None)
     out["type_ok"] = pct(c["type_ok"] for c in checks if c["type_ok"] is not None)
+    out["span_ok"] = pct(c["span_ok"] for c in checks if c["span_ok"] is not None)
     out["assemble_ok"] = pct(c["asm"] for c in checks)
     out["all_ok"] = pct(c["all_ok"] for c in checks)
     out["novel"] = pct(c["novel"] for c in valid) if valid else 0.0       # wśród ważnych: linker spoza zbioru train
     out["unique"] = 100.0 * len({c["canon"] for c in valid}) / max(len(valid), 1)
     out["ref_unique"] = 100.0 * len({r for r in refs if r}) / max(n, 1)    # różnorodność prawdziwych linkerów w próbce
+    # jakość chemiczna: wygenerowane linkery vs prawdziwe linkery z bazy dla tych samych wejść (odniesienie do interpretacji)
+    out.update(quality_means(checks))
+    out.update(quality_means([check_sample(inp, t, train_linkers) for inp, t in kept], prefix="ref_"))
 
     # --- beam search: czy prawdziwy linker jest w top-k ---
     if topk > 1:

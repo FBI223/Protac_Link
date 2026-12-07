@@ -32,6 +32,8 @@ BASE_SPECIAL = ["<s>", "<pad>", "</s>", "<unk>", "<mask>", "<SEP>"]
 LENGTH_TOKENS = ["[L_AUTO]"] + [f"[L_{i}]" for i in range(1, 31)]
 # [LINK_x] = typ linkera (reguły w common/protac_format.py), [LINK_AUTO] = bez wskazania
 LINK_TOKENS = ["[LINK_CYCLIC]", "[LINK_LINEAR]", "[LINK_AUTO]", "[LINK_PEG]", "[LINK_ALKYL]"]
+# [SPAN_n] = liczba wiązań między punktami przyłączenia linkera (common/protac_format.py: linker_span), [SPAN_AUTO] = bez wskazania
+SPAN_TOKENS = ["[SPAN_AUTO]"] + [f"[SPAN_{i}]" for i in range(1, 33)]
 # tokeny biologiczne używane tylko w fine-tuningu: klasa ligazy E3 i klasa celu białkowego (ANY = bez wskazania)
 BIO_TOKENS = ["[E3_CRBN]", "[E3_VHL]", "[E3_IAP]", "[E3_MDM2]", "[E3_OTHER]", "[E3_ANY]",
               "[TGT_KINASE]", "[TGT_NUCLEAR]", "[TGT_EPIGENETIC]", "[TGT_BCL2]", "[TGT_RAS_TF]", "[TGT_OTHER]", "[TGT_ANY]"]
@@ -39,7 +41,7 @@ BIO_TOKENS = ["[E3_CRBN]", "[E3_VHL]", "[E3_IAP]", "[E3_MDM2]", "[E3_OTHER]", "[
 # i unieważniło wytrenowane modele.
 RESERVED_TOKENS = ["[POTENCY_HIGH]", "[POTENCY_MED]", "[POTENCY_LOW]", "[POTENCY_UNK]",
                    "[MW_LOW]", "[MW_HIGH]", "[MW_UNK]", "[LOGP_LOW]", "[LOGP_HIGH]", "[LOGP_UNK]"]
-ALL_SPECIAL = BASE_SPECIAL + LENGTH_TOKENS + LINK_TOKENS + BIO_TOKENS + RESERVED_TOKENS
+ALL_SPECIAL = BASE_SPECIAL + LENGTH_TOKENS + LINK_TOKENS + SPAN_TOKENS + BIO_TOKENS + RESERVED_TOKENS
 
 
 def sample_pretrain_corpus(csv_path, n_rows, seed):
@@ -115,7 +117,7 @@ def report(out_dir, corpus, ft_path):
         msg += f" | <unk> w danych fine-tune: {sum(1 for x in ids if tok.unk_token_id in x)}/{len(ids)}"
     # tokeny sterujące i <SEP> muszą być pojedynczymi tokenami (inaczej BPE pocięłoby je na kawałki)
     one_token = lambda t: len(tok(t, add_special_tokens=False)["input_ids"]) == 1
-    msg += f" | <SEP> jeden token: {'tak' if one_token('<SEP>') else 'NIE'} | [L_12] jeden token: {'tak' if one_token('[L_12]') else 'NIE'}"
+    msg += f" | <SEP> jeden token: {'tak' if one_token('<SEP>') else 'NIE'} | [L_12] i [SPAN_8] jeden token: {'tak' if one_token('[L_12]') and one_token('[SPAN_8]') else 'NIE'}"
     print(msg)
     print(f"        zapisano w: {out_dir}")
 

@@ -11,18 +11,24 @@ Model to BART (6+6 warstw, ok. 47 mln parametrów) trenowany od zera, a potem do
 | `pretrain.py` | pełny pretraining na `DATASETS/pretraining_dataset.csv` → `pretrained_models/<model>_bpe_pretrained/`; `SKIP_FINISHED` pomija gotowe modele, `RESUME` wznawia przerwany trening z ostatniego checkpointu |
 | `finetune.py` | fine-tuning (`fit(..., stop_rule="val_loss"|"fixed")`: early stopping na val albo stała liczba epok),  ocena generacji na val i test → `finetuned_models_<split>/` (`summary.md`, `results/*.json`) |
 
+Augmentacja SMILES w fine-tuningu (`training.finetune.augment_smiles`): `train_utils.AugmentedDataset` przy każdym pobraniu przykładu losuje notację SMILES
+warheadu i E3 (target i tokeny sterujące bez zmian; za długi wariant wraca do kanonicznego); batchowanie po długości używa długości kanonicznych.
+
 Uruchomienie (z korzenia): `python -m protac_link.training.pretrain`, potem `...finetune`. Parametry: `config.yaml → training`
 (`pretraining`, `finetune`, `models`). Fine-tuning: `finetune.learning_rates` to lista, każdy LR jest osobnym przebiegiem.
 
 ## Metryki generacji (`generation.py`)
 
-`valid` – poprawny SMILES z dwoma `*`; `len_ok`, `type_ok` – zgodność z `[L_n]` i `[LINK_x]` z wejścia; `assemble_ok` – linker da
+`valid` – poprawny SMILES z dwoma `*`; `len_ok`, `type_ok`, `span_ok` – zgodność z `[L_n]`, `[LINK_x]` i `[SPAN_n]` z wejścia (`span_ok`: liczba wiązań
+między punktami `*` równa wartości tokenu); `assemble_ok` – linker da
 się wstawić między warhead i E3 do poprawnej cząsteczki; `all_ok` – wszystko naraz; `exact` – identyczny z linkerem z bazy
 (bez stereochemii); `novel` – nie ma go w train; `unique` – różnorodność próbek; `top-k` – trafienie w k wynikach beam search.
 
 To samo wejście (warhead + E3) bywa w danych z kilkoma różnymi linkerami (ok. połowa wierszy testu), więc `exact` ma sufit poniżej 100%:
 `exact_ceiling` – jaki odsetek wierszy testu da się w ogóle trafić jednym linkerem (najlepszy możliwy wynik `exact`); `exact_any` – trafienie
 w którykolwiek znany linker dla tej pary; `top5_any` – to samo dla beam search. Porównuj `exact` z `exact_ceiling`, nie ze 100%.
+Jakość chemiczna (`common/props.py`, dla ważnych linkerów; `ref_*` = to samo dla linkerów z bazy, punkt odniesienia): `sa_mean` – SA score (1 = łatwy,
+10 = trudny), `rot_ratio_mean` – udział wiązań rotowalnych, `hbd_mean` – donory wodoru, `pains` – % linkerów z motywem PAINS. Są w `summary.md` fine-tuningu i w ablacji.
 Walidacja i test do generacji (`VAL_GEN_SAMPLES`, `TEST_GEN_SAMPLES`) to losowa próbka ze stałym ziarnem (pliki są ułożone wg baz, więc
 pierwsze N wierszy byłoby wycinkiem jednej bazy).
 
@@ -36,7 +42,7 @@ nie tylko liczbą epok, ale i harmonogramem LR - nie traktuj ich jako czystego p
 
 Plik `pretraining_dataset.csv` jest uporządkowany cząsteczkami (wiersze jednej cząsteczki - różne cięcia i warianty SMILES - leżą obok siebie).
 Losowanie pojedynczych wierszy do eval dawałoby te same cząsteczki co w train i zaniżony loss. `split_by_molecule` (`train_utils.py`)
-bierze więc do eval losowe spójne bloki wierszy, a z train usuwa pas `max_combos_per_molecule x (1 + num_augmentations)` wierszy wokół
+bierze więc do eval losowe spójne bloki wierszy, a z train usuwa pas `max_combos_per_molecule x (1 + num_augmentations + dodatkowe warianty z wag typów)` wierszy wokół
 każdego bloku. Dotyczy `pretrain.py`. Założenie: plik nie był tasowany po `data_prep.py`. Nie wykrywa to tej samej
 cząsteczki wpisanej w ChEMBL dwa razy w odległych miejscach pliku (np. różne stereoizomery).
 

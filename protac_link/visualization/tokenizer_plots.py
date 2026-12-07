@@ -7,7 +7,7 @@ Wymaga: tokenizera (tokenizer_bpe/), DATASETS/finetune_dataset_1d.csv i (opcjona
 Wyniki (PNG) w tokenizer_<nazwa>/figures/:
   01_dlugosc_w_tokenach.png    rozkład liczby tokenów wejścia i celu (pretraining vs fine-tuning) + limit z config.yaml
   02_najczestsze_tokeny.png    30 najczęstszych tokenów w fine-tuningu (sterujące i SMILES osobnymi kolorami)
-  03_tokeny_sterujace.png      udział wartości [L_n], [LINK_x], [E3_x], [TGT_x] w pretreningu i fine-tuningu
+  03_tokeny_sterujace.png      udział wartości [L_n], [LINK_x], [SPAN_n], [E3_x], [TGT_x] w pretreningu i fine-tuningu
   04_przyklad_tokenizacji.png  jeden przykład wejścia i celu pocięty na tokeny (każdy token osobnym kolorowym polem)
 """
 import argparse
@@ -22,7 +22,7 @@ from protac_link.visualization import style
 from protac_link.visualization.style import INK, INK2, PALETTE, grid, save, title
 
 plt = style.plt
-COND = re.compile(r"^\[(L_|LINK_|E3_|TGT_)")
+COND = re.compile(r"^\[(L_|LINK_|SPAN_|E3_|TGT_)")
 SPECIAL = re.compile(r"^(<.*>|\[(PAD|UNK|CLS|SEP|MASK)\])$")
 
 
@@ -95,8 +95,9 @@ def plot_top_tokens(tok, ft, outdir, k=30):
 def plot_control_tokens(ft, pre, outdir):
     """Udział wartości każdej rodziny tokenów sterujących. Tokeny E3 i TGT występują tylko w fine-tuningu (to zamierzone)."""
     fams = [("L", r"\[L_(\d+|AUTO)\]", "długość [L_n]"), ("LINK", r"\[LINK_([A-Z]+)\]", "typ linkera [LINK_x]"),
-            ("E3", r"\[E3_([A-Z0-9]+)\]", "ligaza [E3_x]"), ("TGT", r"\[TGT_([A-Z_0-9]+)\]", "cel [TGT_x]")]
-    fig, axes = plt.subplots(2, 2, figsize=(13, 7))
+            ("SPAN", r"\[SPAN_(\d+|AUTO)\]", "rozpiętość [SPAN_n]"), ("E3", r"\[E3_([A-Z0-9]+)\]", "ligaza [E3_x]"), ("TGT", r"\[TGT_([A-Z_0-9]+)\]", "cel [TGT_x]")]
+    fig, axes = plt.subplots(2, 3, figsize=(17, 7))
+    axes.ravel()[-1].axis("off")                                   # pięć rodzin w siatce 2x3: ostatnie pole puste
     for ax, (fam, rx, name) in zip(axes.ravel(), fams):
         grid(ax, "y")
         series = {"fine-tuning": ft["input"].str.extract(rx, expand=False).dropna()}

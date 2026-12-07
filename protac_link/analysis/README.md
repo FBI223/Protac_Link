@@ -23,6 +23,8 @@ Skrypty pomocnicze do oceny wyników; żaden nie jest potrzebny do samego trenin
 - LR wariantów z pretreningiem jest brany automatycznie z wyników `finetune.py` (przebieg z najniższym `val_eval_loss`; bez wyników skrypt
   przerywa z komunikatem). Żeby wymusić wartość, zostaw w `training.finetune.learning_rates` (config.yaml) tylko ją. LR bez pretreningu to
   `training.finetune.scratch_learning_rate`.
+- Nowe warianty: `no_span` (bez `[SPAN_n]`) i `no_augment` (bez augmentacji SMILES warheadu/E3 w treningu); `no_cond` usuwa też `[SPAN_n]`.
+  Zgodność z `[SPAN_n]` to flaga `span_ok` (wchodzi do `all_ok`); raport ma też SA score i odsetek PAINS. `baseline_freq` wybiera linker o zadanej długości, typie i rozpiętości.
 - Szybki test: `STOP_RULE="fixed"`, `MAX_EPOCHS=8`, `RUN_TAG="v2"`, `ACTIVE=["pretrained","no_e3_tgt","no_dropout"]` (+ `baseline_freq`).
 
 `ablation` używa funkcji z `training.finetune` (`fit`, flagi tokenów) i `training.generation`, więc zmiany w fine-tuningu

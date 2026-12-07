@@ -3,7 +3,8 @@ Pretraining: cięcie cząsteczek ChEMBL na przykłady "dwie kotwice -> linker" (
 
 Każdą cząsteczkę tniemy w 2 miejscach (pojedyncze niepierścieniowe wiązania) na 3 fragmenty: kotwica1 - linker - kotwica2.
 Wynik: DATASETS/pretraining_dataset.csv z kolumnami `input`, `target`:
-    input : [L_n] [LINK_x] kotwica1* <SEP> kotwica2*        target: *linker*  (dwa punkty przyłączenia '*')
+    input : [L_n] [LINK_x] [SPAN_n] kotwica1* <SEP> kotwica2*        target: *linker*  (dwa punkty przyłączenia '*')
+[SPAN_n] = liczba wiązań między punktami przyłączenia (linker_span); typy linkera są ważone (data.linker_type_weights, patrz niżej).
 Długość linkera = liczba ciężkich atomów bez '*' (tak samo jak w prepare_finetune_data.py). Augmentacja dotyczy tylko
 WEJŚCIA (losowe warianty SMILES kotwic); target jest zawsze kanoniczny.
 
@@ -29,7 +30,7 @@ from tqdm import tqdm
 
 from protac_link.common.chem import SINGLE_ACYCLIC, largest_fragment, mol_or_none, n_dummies, no_stereo
 from protac_link.common.config import abspath, load_config
-from protac_link.common.protac_format import build_input, e3_class_mol, linker_type
+from protac_link.common.protac_format import build_input, e3_class_mol, linker_span, linker_type
 
 # Parametry czytane na poziomie modułu, żeby widziały je wszystkie procesy Pool.
 _CFG = load_config()["data"]
@@ -42,6 +43,7 @@ MIN_LINKER_ATOMS = _CFG.get("min_linker_atoms", 4)
 MAX_LINKER_ATOMS = _CFG.get("max_linker_atoms", 30)
 TOKEN_DROPOUT = float(_CFG.get("token_dropout", 0.1))          # ułamek wierszy z [LINK_AUTO] i (osobno) z [L_AUTO]: model uczy się też bez wskazania
 EXCLUDE = _CFG.get("exclude", "none")                          # none | exact | like: wykluczanie PROTAC-ów z baz z ChEMBL (flaga --exclude nadpisuje)
+TYPE_WEIGHTS = {k: float(v) for k, v in (_CFG.get("linker_type_weights") or {}).items()}   # waga typu linkera: > 1 = więcej wariantów SMILES cięcia, < 1 = losowo pomijane cięcia
 LIKE_MIN_ATOMS = 40                                            # tryb "like": min. liczba ciężkich atomów cząsteczki "podobnej do PROTAC-a"
 
 
@@ -81,12 +83,20 @@ def slice_molecule(smiles):
         random.shuffle(anchors)  # kolejność kotwic nie może zależeć od numeracji atomów
         target = Chem.MolToSmiles(linker)
         link_cls = linker_type(target)
+        # Ważenie typów: ChEMBL ma za mało linkerów PEG/ALKYL, a za dużo LINEAR w porównaniu z bazami PROTAC. Waga w < 1 losowo
+        # pomija cięcia danego typu; w > 1 dodaje (w - 1) kolejnych losowych zapisów SMILES kotwic tego samego cięcia (inne wejście, ten sam target).
+        w = TYPE_WEIGHTS.get(link_cls, 1.0)
+        if w < 1.0 and random.random() > w:
+            continue
+        n_extra = (int(w) - 1 + int(random.random() < w - int(w))) if w > 1.0 else 0
+        span = linker_span(target)
         variants = [[Chem.MolToSmiles(a) for a in anchors]]
-        variants += [[Chem.MolToSmiles(a, canonical=False, doRandom=True) for a in anchors] for _ in range(NUM_AUG)]
+        variants += [[Chem.MolToSmiles(a, canonical=False, doRandom=True) for a in anchors] for _ in range(NUM_AUG + n_extra)]
         for a1, a2 in dict.fromkeys(map(tuple, variants)):  # bez duplikatów
             link = "AUTO" if random.random() < TOKEN_DROPOUT else link_cls
             length_token = "AUTO" if random.random() < TOKEN_DROPOUT else None
-            rows.append(build_input(length, a1, a2, link_type=link, length_token=length_token) + f",{target}\n")
+            span_token = "AUTO" if random.random() < TOKEN_DROPOUT else span
+            rows.append(build_input(length, a1, a2, link_type=link, length_token=length_token, span=span_token) + f",{target}\n")
         accepted += 1
     return rows
 

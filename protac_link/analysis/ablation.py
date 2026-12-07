@@ -9,11 +9,13 @@ Warianty (słownik VARIANTS; aktywne wybierasz w ACTIVE):
   baseline_freq     BEZ uczenia: najczęstszy linker z train o zadanej długości i typie (punkt odniesienia; jedno ziarno)
   no_e3 / no_tgt    wejście bez tokenu [E3_x] / bez [TGT_x];  no_e3_tgt = oba naraz -> ile daje warunkowanie ligazą i celem
   no_len_type       bez [L_n] i [LINK_x]            -> ile daje kontrola długości i typu linkera
+  no_span           bez [SPAN_n] (zostaje [L_n])    -> ile daje token rozpiętości (liczba wiązań między punktami przyłączenia)
   no_cond           bez żadnych tokenów sterujących -> model "czysty"
-  no_dropout        w train tokeny zawsze jawne (bez [L_AUTO], [LINK_AUTO], [E3_ANY], [TGT_ANY]) -> ile daje dropout tokenów
+  no_dropout        w train tokeny zawsze jawne (bez [L_AUTO], [LINK_AUTO], [SPAN_AUTO], [E3_ANY], [TGT_ANY]) -> ile daje dropout tokenów
+  no_augment        bez losowej notacji SMILES warheadu i E3 w treningu (training.finetune.augment_smiles) -> ile daje augmentacja
   pretrained_25pct / scratch_25pct / ..._10pct   krzywa uczenia: ile danych fine-tuningu wystarcza z pretreningiem i bez
 
-Ważne: poprawność względem warunków (zgodność z [L_n] i [LINK_x]) liczymy ZAWSZE względem PIERWOTNEGO wejścia testu, także
+Ważne: poprawność względem warunków (zgodność z [L_n], [LINK_x] i [SPAN_n]) liczymy ZAWSZE względem PIERWOTNEGO wejścia testu, także
 dla wariantów, w których modelowi tokenów nie podano. Dzięki temu widać, ile kontroli dają tokeny (bez nich zgodność jest
 przypadkowa).
 
@@ -45,13 +47,13 @@ from transformers import set_seed
 from protac_link.analysis.stats import mean_sd, paired_bootstrap
 from protac_link.common.chem import canon, heavy_atoms
 from protac_link.common.config import abspath
-from protac_link.common.protac_format import linker_type
+from protac_link.common.protac_format import SPAN_MAX, linker_span, linker_type
 from protac_link.training import finetune as ft
 from protac_link.training.generation import (assemble_ok, build_prompts, check_sample, generate, pair_key, parse_input,
-                                              random_subset, reference_sets)
+                                              parse_span, quality_means, random_subset, reference_sets)
 from protac_link.training.models import MODEL_CLASSES, get_model
-from protac_link.training.train_utils import (check_position_limits, free_memory, length_limits, load_tokenizer,
-                                              make_preprocess, md_table, tokenize_dataset)
+from protac_link.training.train_utils import (build_train_dataset, check_position_limits, free_memory, length_limits,
+                                              load_tokenizer, make_preprocess, md_table, tokenize_dataset)
 
 # ----------------------------------------------------------------------
 # Parametry uczenia z config.yaml (wspólne z finetune.py)
@@ -80,15 +82,17 @@ VARIANTS = {
     "no_tgt":           dict(init="pretrained", strip=["tgt"]),
     "no_e3_tgt":        dict(init="pretrained", strip=["e3", "tgt"]),
     "no_len_type":      dict(init="pretrained", strip=["len", "type"]),
-    "no_cond":          dict(init="pretrained", strip=["len", "type", "e3", "tgt"]),
+    "no_span":          dict(init="pretrained", strip=["span"]),
+    "no_cond":          dict(init="pretrained", strip=["len", "type", "span", "e3", "tgt"]),
     "no_dropout":       dict(init="pretrained", no_dropout=True),
+    "no_augment":       dict(init="pretrained", augment=False),
     "pretrained_25pct": dict(init="pretrained", frac=0.25),
     "scratch_25pct":    dict(init="scratch", frac=0.25),
     "pretrained_10pct": dict(init="pretrained", frac=0.10),
     "scratch_10pct":    dict(init="scratch", frac=0.10),
 }
 ACTIVE = ["pretrained", "scratch", "baseline_freq", "no_e3", "no_tgt", "no_e3_tgt",
-          "no_len_type", "no_dropout", "pretrained_25pct", "scratch_25pct"]
+          "no_len_type", "no_span", "no_dropout", "no_augment", "pretrained_25pct", "scratch_25pct"]
 
 TEST_GEN_SAMPLES = None            # ile przykładów testu do oceny (None = wszystkie)
 SAMPLE_PROMPTS = 100               # ile zapytań do próbkowania wielu linkerów (0 = pomiń)
@@ -103,9 +107,9 @@ OUT_DIR = abspath("ablation_runs") + ft.DATA.suffix + (f"_{RUN_TAG}" if RUN_TAG 
 RESULTS_DIR = os.path.join(OUT_DIR, "results")
 PER_EX_DIR = os.path.join(OUT_DIR, "per_example")
 
-FAMILY_RE = {"len": r"\[L_[A-Za-z0-9]+\]", "type": r"\[LINK_[A-Za-z]+\]",
+FAMILY_RE = {"len": r"\[L_[A-Za-z0-9]+\]", "type": r"\[LINK_[A-Za-z]+\]", "span": r"\[SPAN_[A-Za-z0-9]+\]",
              "e3": r"\[E3_[A-Za-z0-9]+\]", "tgt": r"\[TGT_[A-Za-z_]+\]"}
-FLAG_KEYS = ("valid", "exact", "exact_any", "all_ok", "len_ok", "type_ok", "asm", "novel")
+FLAG_KEYS = ("valid", "exact", "exact_any", "all_ok", "len_ok", "type_ok", "span_ok", "asm", "novel")
 
 
 # ----------------------------------------------------------------------
@@ -118,12 +122,15 @@ def strip_families(inp, families):
 
 
 def undo_dropout(inp, row):
-    """Podstaw jawne wartości w miejsce [L_AUTO], [LINK_AUTO], [E3_ANY], [TGT_ANY] (z kolumn zbioru)."""
+    """Podstaw jawne wartości w miejsce [L_AUTO], [LINK_AUTO], [SPAN_AUTO], [E3_ANY], [TGT_ANY] (z kolumn zbioru)."""
     for tok, col, fmt in (("[L_AUTO]", "linker_len", "[L_{}]"), ("[LINK_AUTO]", "linker_type", "[LINK_{}]"),
-                          ("[E3_ANY]", "e3_class", "[E3_{}]"), ("[TGT_ANY]", "warhead_type", "[TGT_{}]")):
+                          ("[SPAN_AUTO]", "linker_span", "[SPAN_{}]"), ("[E3_ANY]", "e3_class", "[E3_{}]"),
+                          ("[TGT_ANY]", "warhead_type", "[TGT_{}]")):
         val = row[col]
+        if isinstance(val, (float, np.floating)) and np.isfinite(val) and float(val).is_integer():
+            val = int(val)                                    # kolumna z brakami wczytuje się jako float (np. 6.0)
         if tok in inp and isinstance(val, (str, int, np.integer)) and str(val) not in ("AUTO", "ANY", "nan"):
-            inp = inp.replace(tok, fmt.format(val))
+            inp = inp.replace(tok, fmt.format(min(val, SPAN_MAX) if col == "linker_span" else val))
     return inp
 
 
@@ -132,7 +139,7 @@ def variant_data(vcfg, seed):
     tr, va, te = (pd.read_csv(p) for p in (ft.DATA.train, ft.DATA.val, ft.DATA.test))
     fams = vcfg.get("strip", [])
     if vcfg.get("no_dropout"):
-        missing = [c for c in ("linker_len", "linker_type", "e3_class", "warhead_type") if c not in tr.columns]
+        missing = [c for c in ("linker_len", "linker_type", "linker_span", "e3_class", "warhead_type") if c not in tr.columns]
         if missing:
             raise SystemExit(f"Wariant no_dropout potrzebuje kolumn {missing} w {ft.DATA.train} (z prepare_finetune_data.py).")
         tr["input"] = [undo_dropout(r["input"], r) for _, r in tr.iterrows()]
@@ -145,9 +152,12 @@ def variant_data(vcfg, seed):
     return rows(tr), rows(va), rows(te), list(zip(te["input"], te["target"]))
 
 
+def to_dataset(rows):
+    return Dataset.from_dict({"input": [r[0] for r in rows], "target": [r[1] for r in rows]})
+
+
 def tokenize(rows, process_fn, name):
-    ds = Dataset.from_dict({"input": [r[0] for r in rows], "target": [r[1] for r in rows]})
-    return tokenize_dataset(ds, process_fn, ft.NUM_PROC, name)
+    return tokenize_dataset(to_dataset(rows), process_fn, ft.NUM_PROC, name)
 
 
 # ----------------------------------------------------------------------
@@ -169,6 +179,7 @@ def set_flags(flags, i, check, target, any_refs=()):
     flags["asm"][i] = check["asm"]
     flags["len_ok"][i] = np.nan if check["len_ok"] is None else float(check["len_ok"])
     flags["type_ok"][i] = np.nan if check["type_ok"] is None else float(check["type_ok"])
+    flags["span_ok"][i] = np.nan if check["span_ok"] is None else float(check["span_ok"])
     flags["novel"][i] = float(check["novel"]) if check["valid"] else np.nan
 
 
@@ -183,10 +194,13 @@ def evaluate(model, tokenizer, prompt_rows, check_rows, add_eos, max_in, train_l
     preds = [p[0] for p in generate(model, tokenizer, prompts, **ft.GEN_KW)]
     flags = new_flags(n_total)
     pair_refs, ceiling = reference_sets(check_rows)       # znane linkery dla każdej pary warhead+E3 (do exact_any i sufitu exact)
+    checks = []
     for i, p in zip(keep, preds):
         inp, tgt = check_rows[i]
-        set_flags(flags, i, check_sample(inp, p, train_linkers), tgt, pair_refs.get(pair_key(inp), ()))
+        checks.append(check_sample(inp, p, train_linkers))
+        set_flags(flags, i, checks[-1], tgt, pair_refs.get(pair_key(inp), ()))
     out = {**summarize(flags), "test_n": n_total, "test_dropped": n_total - len(keep), "test_exact_ceiling": 100.0 * ceiling}
+    out.update({f"test_{k}": v for k, v in quality_means(checks).items()})     # SA, elastyczność, donory H, PAINS
 
     if SAMPLE_PROMPTS > 0:
         # LOSOWA, stała dla wszystkich wariantów i ziaren próbka zapytań (wybierana po indeksie w teście, więc wariant z krótszymi
@@ -235,12 +249,14 @@ def run_baseline(model_type, variant, run_name, train_linkers):
     if TEST_GEN_SAMPLES:                                  # losowa (ta sama dla każdego przebiegu) próbka, nie pierwsze N wierszy
         te = te.iloc[random_subset(len(te), TEST_GEN_SAMPLES)]
     freq = Counter(c for c in map(canon, tr["target"]) if c is not None)
-    cands = [(c, heavy_atoms(c), linker_type(c)) for c, _ in freq.most_common()]
+    cands = [(c, heavy_atoms(c), linker_type(c), linker_span(c)) for c, _ in freq.most_common()]
     flags = new_flags(len(te))
     pair_refs, ceiling = reference_sets(list(zip(te["input"], te["target"])))
     for i, (inp, tgt) in enumerate(zip(te["input"], te["target"])):
         length, ltype, warhead, e3 = parse_input(inp)
-        pool = [c for c, n, t in cands if (length is None or n == length) and (ltype is None or t == ltype)]
+        span = parse_span(inp)
+        pool = [c for c, n, t, s in cands if (length is None or n == length) and (ltype is None or t == ltype)
+                and (span is None or s == span)]
         if not pool:
             continue
         pick = next((c for c in pool[:50] if warhead and e3 and assemble_ok(warhead, e3, c)), pool[0])
@@ -268,7 +284,8 @@ def run_one(run_cfg, variant, vcfg, seed, run_name, train_linkers):
     tokenizer = load_tokenizer(tok_type)
     add_eos, process_fn = make_preprocess(tokenizer, max_in, max_tgt)
     train_rows, val_rows, test_rows, test_check = variant_data(vcfg, seed)
-    train_ds = tokenize(train_rows, process_fn, f"train {run_name}")
+    train_ds = build_train_dataset(to_dataset(train_rows), tokenizer, max_in, max_tgt, ft.NUM_PROC, f"train {run_name}",
+                                   vcfg.get("augment", ft.AUGMENT), seed)
     val_ds = tokenize(val_rows, process_fn, f"val {run_name}")
 
     if scratch:
@@ -316,8 +333,8 @@ LIMITATIONS = [
     "(zmień `finetune_split.strategy`, uruchom `prepare_finetune_data.py`, `RECOMPUTE = True`).",
     "- **Jeden LR na wariant.** Scratch ma osobny LR i więcej epok, ale nie jest strojony; jeśli scratch jest bliski "
     "pretrained, sprawdź jeszcze 1e-4 i 6e-4 dla scratch, zanim uznasz, że pretraining nic nie daje.",
-    "- **Metryki chemiczne są zastępcze.** Nie ma oceny właściwości (np. logP, SAscore, dopasowanie do kieszeni, "
-    "docking). Dodaj je, jeśli ocena ma mieć znaczenie biologiczne.",
+    "- **Metryki chemiczne są zastępcze.** Są SA, PAINS, udział wiązań rotowalnych i donory wodoru, ale nie ma oceny "
+    "dopasowania do kieszeni ani dockingu. Dodaj je, jeśli ocena ma mieć znaczenie biologiczne.",
     "- **Jeden pretraining.** Wszystkie warianty startują z tego samego pretrenowanego modelu, a ziarna zmieniają tylko "
     "fine-tuning. Warianty pretreningu (bez [LINK_x], mniej danych), tokenizer i rozmiar modelu wymagają osobnego "
     "pretreningu i nie są tu sprawdzane.",
@@ -329,8 +346,8 @@ LIMITATIONS = [
     "- **Test nie służy do wyboru.** Wybór epoki (tylko `val_loss`) opiera się na walidacji; test jest użyty wyłącznie do raportu.",
 ]
 REPORT_METRICS = [("val_eval_loss", "val loss", 3), ("test_valid", "valid %", 1), ("test_exact", "exact %", 1),
-                  ("test_exact_any", "exact_any %", 1), ("test_len_ok", "len_ok %", 1), ("test_type_ok", "type_ok %", 1), ("test_all_ok", "all_ok %", 1),
-                  ("test_novel", "novel %", 1), ("test_sample_all_ok", "sample_all_ok %", 1),
+                  ("test_exact_any", "exact_any %", 1), ("test_len_ok", "len_ok %", 1), ("test_type_ok", "type_ok %", 1), ("test_span_ok", "span_ok %", 1),
+                  ("test_all_ok", "all_ok %", 1), ("test_novel", "novel %", 1), ("test_sa_mean", "SA", 2), ("test_pains", "PAINS %", 1), ("test_sample_all_ok", "sample_all_ok %", 1),
                   ("test_sample_distinct_ok", "distinct_ok", 2), ("epochs_run", "epoki", 1)]
 
 
@@ -381,8 +398,8 @@ def report_model(model, d):
                  "**nie** zmienność ziaren (inicjalizacji i kolejności danych). Przy kilku ziarnach oceniaj różnicę razem z "
                  "odchyleniem standardowym z tabeli powyżej.",
                  ">",
-                 "> `baseline_freq` (bez uczenia) wybiera najczęstszy linker z train o zadanej długości i typie, więc spełnia "
-                 "`len_ok` i `type_ok` z konstrukcji; dlatego jest oceniany po `exact`, a nie po `all_ok`.", ""]
+                 "> `baseline_freq` (bez uczenia) wybiera najczęstszy linker z train o zadanej długości, typie i rozpiętości, więc spełnia "
+                 "`len_ok`, `type_ok` i `span_ok` z konstrukcji; dlatego jest oceniany po `exact`, a nie po `all_ok`.", ""]
 
     curve = []   # krzywa uczenia
     for init in ("pretrained", "scratch"):
@@ -410,7 +427,7 @@ def build_report():
     rule_txt = {"val_loss": "early stopping, epoka z najniższym val loss", "fixed": f"stała liczba epok ({MAX_EPOCHS}), ostatni model"}
     text = ["# Ablacja fine-tuningu - podsumowanie", "",
             f"Przebiegów: {len(df)}; ziarna: {sorted(df['seed'].unique().tolist())}. Wartości: średnia ± odchylenie "
-            f"standardowe z ziaren. Zgodność z warunkami ([L_n], [LINK_x]) liczona względem PIERWOTNEGO wejścia testu.",
+            f"standardowe z ziaren. Zgodność z warunkami ([L_n], [LINK_x], [SPAN_n]) liczona względem PIERWOTNEGO wejścia testu.",
             f"Reguła zatrzymania: {', '.join(rule_txt.get(r, r) for r in rules)}"
             + (f"; etykieta przebiegu: `{RUN_TAG}`." if RUN_TAG else "."), ""]
     conclusions, summary = [], []

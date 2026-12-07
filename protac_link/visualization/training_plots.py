@@ -67,7 +67,7 @@ def plot_finetune(df, outdir, split):
     b.set_title("metryki na teście (wyżej = lepiej)")
     b.legend(ncol=2, fontsize=8, loc="upper right")
     title(fig, f"Fine-tuning: porównanie przebiegów (split {split})",
-          "all_ok = poprawny linker pasujący do warheadu i E3, zgodny z [L_n] i [LINK_x]; exact = identyczny z linkerem z bazy; "
+          "all_ok = poprawny linker pasujący do warheadu i E3, zgodny z [L_n], [LINK_x] i [SPAN_n]; exact = identyczny z linkerem z bazy; "
           "próbki = wiele linkerów na zapytanie. Wybór modelu po val loss, test tylko do raportu.")
     fig.tight_layout(rect=(0, 0.04, 1, 0.94))
     save(fig, outdir, "finetune_porownanie")

@@ -26,7 +26,8 @@ a parametry wywołania nadpisują je (`--help` pokazuje wszystkie).
 
 | Nazwa | Tokeny na wejściu |
 |---|---|
-| `auto` | `[L_AUTO] [LINK_AUTO]`: model sam wybiera długość i typ |
+| `auto` | `[L_AUTO] [LINK_AUTO] [SPAN_AUTO]`: model sam wybiera długość, typ i rozpiętość |
+| `rozpietosc`, `rozpietosc+N` / `rozpietosc-N` | tylko `[SPAN_n]` (prawdziwa rozpiętość albo przesunięta o N wiązań); grupa `rozpietosci` = ±2; własny przypadek: `--span` |
 | `dlugosc` | tylko `[L_n]` z przypadku |
 | `dlugosc_typ` / `pelne` | `[L_n]` + `[LINK_x]` (`pelne` dodatkowo klasa E3 i celu) |
 | `typ_<X>` | wymuszony typ linkera `PEG`/`ALKYL`/`CYCLIC`/`LINEAR` |
@@ -34,13 +35,13 @@ a parametry wywołania nadpisują je (`--help` pokazuje wszystkie).
 | `cel_<X>`, `e3_<X>` | podmieniona klasa celu lub ligazy (test, czy model reaguje na te tokeny) |
 | grupy `typy` (cztery typy), `dlugosci` (±3), `cele`, `e3` | zestaw scenariuszy naraz; zamiana na klasę, którą przypadek już ma, jest pomijana |
 
-Domyślnie: `auto`, `dlugosc_typ`, `pelne`, `typy`, `dlugosci`. Scenariusze podajesz po spacji (`--scenarios auto pelne typy`). Brakujące wartości przypadku (np. nieznana klasa celu) zastępują tokeny neutralne.
+Domyślnie: `auto`, `dlugosc_typ`, `rozpietosc`, `pelne`, `typy`, `dlugosci`. Scenariusze podajesz po spacji (`--scenarios auto pelne typy`). Brakujące wartości przypadku (np. nieznana klasa celu) zastępują tokeny neutralne.
 
 ## Co jest w raporcie
 
 - Dla każdego przypadku: wejście (warhead, E3, wzorcowy linker z bazy, jeśli jest) i karty z wygenerowanymi liniowymi
   PROTAC-ami, kolorowanymi rolami (warhead niebieski, linker pomarańczowy, ligand E3 zielony).
-- Znaczniki zgodności: ✓ / ✗ / – dla poprawności, długości `[L_n]`, typu `[LINK_x]` i możliwości złożenia PROTAC-a.
+- Znaczniki zgodności: ✓ / ✗ / – dla poprawności, długości `[L_n]`, typu `[LINK_x]`, rozpiętości `[SPAN_n]` i możliwości złożenia PROTAC-a.
 - Zbiorcze porównanie scenariuszy (`scenario_summary.png`): jak często model spełnia zadane warunki.
 
 Raport jest samodzielnym plikiem HTML (obrazy wbudowane), więc można go przesłać dalej. Przy dużej liczbie przypadków

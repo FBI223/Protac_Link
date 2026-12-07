@@ -2,9 +2,10 @@
 Format wejścia modelu i reguły tokenów warunkujących - WSPÓLNE dla przygotowania danych i generowania.
 Dzięki temu przy generowaniu budujesz wejście dokładnie tak samo jak w treningu.
 
-Format:  [L_<n>] [LINK_<typ>] [E3_<klasa>] [TGT_<klasa>] <warhead z *> <SEP> <ligand E3 z *>
-W pretreningu są tylko [L_n] i [LINK_x] (ogólna chemia nie ma ligandów E3 ani celów); [E3_x] i [TGT_x] pojawiają się
-dopiero w fine-tuningu. Wszystkie tokeny istnieją w tokenizerze od początku (tokenization/build_tokenizers.py).
+Format:  [L_<n>] [LINK_<typ>] [SPAN_<n>] [E3_<klasa>] [TGT_<klasa>] <warhead z *> <SEP> <ligand E3 z *>
+[L_n] = liczba ciężkich atomów linkera, [SPAN_n] = liczba wiązań na najkrótszej ścieżce między punktami przyłączenia ("effective length":
+odległość warhead - E3, niezależna od rozgałęzień). W pretreningu są tylko [L_n], [LINK_x] i [SPAN_n] (ogólna chemia nie ma ligandów E3
+ani celów); [E3_x] i [TGT_x] pojawiają się dopiero w fine-tuningu. Wszystkie tokeny istnieją w tokenizerze od początku (tokenization/build_tokenizers.py).
 
 Reguły są celowo proste i czytelne - zmień je tutaj, jeśli chcesz inne kategorie.
 """
@@ -16,6 +17,7 @@ from protac_link.common.chem import mol_or_none
 
 LINK_TOKENS = {"CYCLIC": "[LINK_CYCLIC]", "LINEAR": "[LINK_LINEAR]", "PEG": "[LINK_PEG]",
                "ALKYL": "[LINK_ALKYL]", "AUTO": "[LINK_AUTO]"}
+SPAN_MAX = 32                                                   # linker ma <= 30 ciężkich atomów, więc ścieżka <= 31 wiązań
 E3_TOKENS = {"CRBN": "[E3_CRBN]", "VHL": "[E3_VHL]", "IAP": "[E3_IAP]", "MDM2": "[E3_MDM2]",
              "OTHER": "[E3_OTHER]", "ANY": "[E3_ANY]"}
 TGT_TOKENS = {"KINASE": "[TGT_KINASE]", "NUCLEAR": "[TGT_NUCLEAR]", "EPIGENETIC": "[TGT_EPIGENETIC]",
@@ -115,18 +117,35 @@ def target_class(name):
     return "OTHER"
 
 
+def linker_span(linker_smiles):
+    """Liczba wiązań na najkrótszej ścieżce między dwoma punktami przyłączenia '*' (None, gdy nie ma dokładnie dwóch '*').
+
+    To odległość topologiczna warhead - E3 przez linker (Link-INVENT: "linker effective length"); dla rozgałęzionego linkera jest
+    mniejsza niż liczba jego atomów, więc [L_n] i [SPAN_n] niosą różną informację."""
+    mol = linker_smiles if isinstance(linker_smiles, Chem.Mol) else mol_or_none(linker_smiles)
+    if mol is None:
+        return None
+    dummies = [a.GetIdx() for a in mol.GetAtoms() if a.GetAtomicNum() == 0]
+    if len(dummies) != 2:
+        return None
+    return int(Chem.GetDistanceMatrix(mol)[dummies[0], dummies[1]])
+
+
 # ----------------------------------------------------------------------
 # Budowa wejścia modelu
 # ----------------------------------------------------------------------
-def build_input(linker_len, warhead, e3, link_type=None, e3_cls=None, length_token=None, tgt_cls=None):
+def build_input(linker_len, warhead, e3, link_type=None, e3_cls=None, length_token=None, tgt_cls=None, span=None):
     """
-    Składa wejście modelu: [L_n] [LINK_x] [E3_x] [TGT_x] warhead <SEP> e3.
+    Składa wejście modelu: [L_n] [LINK_x] [SPAN_n] [E3_x] [TGT_x] warhead <SEP> e3.
     link_type / e3_cls / tgt_cls: None = pomiń token; "AUTO"/"ANY" = token neutralny ('bez wskazania').
     length_token: None -> [L_<linker_len>], "AUTO" -> [L_AUTO].
+    span: liczba wiązań między punktami przyłączenia (int) -> [SPAN_n]; None albo "AUTO" -> [SPAN_AUTO] (token zawsze jest w wejściu,
+    bo model nie widział w treningu wejść bez niego).
     """
     parts = ["[L_AUTO]" if length_token == "AUTO" else f"[L_{int(linker_len)}]"]
     if link_type is not None:
         parts.append(LINK_TOKENS[link_type])
+    parts.append("[SPAN_AUTO]" if span in (None, "AUTO") else f"[SPAN_{min(int(span), SPAN_MAX)}]")
     if e3_cls is not None:
         parts.append(E3_TOKENS[e3_cls])
     if tgt_cls is not None:
@@ -137,7 +156,7 @@ def build_input(linker_len, warhead, e3, link_type=None, e3_cls=None, length_tok
 # ----------------------------------------------------------------------
 # Rozbiór wejścia modelu (odwrotność build_input)
 # ----------------------------------------------------------------------
-_COND_TOKEN = re.compile(r"^\[(L_|LINK_|E3_|TGT_)")
+_COND_TOKEN = re.compile(r"^\[(L_|LINK_|SPAN_|E3_|TGT_)")
 
 
 def split_input(inp):

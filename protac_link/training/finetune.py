@@ -11,11 +11,13 @@ Wyjście:  finetuned_models[_<split>]/<model>_<tokenizer>_ft_lr<LR>/   (najlepsz
           finetuned_models[_<split>]/summary.md / summary.csv         (tabela podsumowująca)
 Dla splitu innego niż 'pair' wyniki trafiają do osobnego katalogu (np. finetuned_models_target) i niczego nie nadpisują.
 
-Format wejścia modelu: [L_n] [LINK_x] [E3_x] [TGT_x] warhead* <SEP> E3*  ->  linker (dwa punkty przyłączenia '*').
+Format wejścia modelu: [L_n] [LINK_x] [SPAN_n] [E3_x] [TGT_x] warhead* <SEP> E3*  ->  linker (dwa punkty przyłączenia '*').
+Augmentacja (training.finetune.augment_smiles): w każdej epoce warhead i E3 mają losową notację SMILES (target kanoniczny).
 
 Trening: najlepsza epoka wybierana po eval_loss na walidacji, zatrzymanie po `patience` epokach bez poprawy (config.yaml).
 Ocena po treningu (walidacja i test): generacja zachłanna (ważność, dokładne odtworzenie, zgodność długości i typu,
-nowość linkera względem train, możliwość podstawienia między warhead i E3), beam search (top-k) oraz próbkowanie wielu
+rozpiętość [SPAN_n], nowość linkera względem train, możliwość podstawienia między warhead i E3, jakość chemiczna: SA, PAINS,
+udział wiązań rotowalnych, donory wodoru), beam search (top-k) oraz próbkowanie wielu
 linkerów na zapytanie (różnorodność i nowość - to jest właściwa jakość generatora; patrz generation.py).
 Test jest liczony po wyborze modelu na walidacji; nie służy do strojenia. Przebiegi z gotowym wynikiem są pomijane.
 """
@@ -35,8 +37,8 @@ from protac_link.common.config import abspath, finetune_paths, load_config
 from protac_link.training.generation import evaluate_generation, random_subset
 from protac_link.training.models import MODEL_CLASSES
 from protac_link.training.train_utils import (LengthBucketTrainer, batch_plan, check_position_limits, df_to_md,
-                                              free_memory, get_lengths, length_limits, load_tokenizer, make_collator,
-                                              make_preprocess, make_training_args, tokenize_dataset)
+                                              build_train_dataset, free_memory, get_lengths, length_limits, load_tokenizer,
+                                              make_collator, make_preprocess, make_training_args, tokenize_dataset)
 
 # ----------------------------------------------------------------------
 # USTAWIENIA (edytuj tutaj; reszta parametrów w config.yaml)
@@ -69,6 +71,7 @@ EPOCHS = int(FT["epochs"])
 PATIENCE = int(FT["patience"])
 WARMUP_RATIO = float(FT["warmup_ratio"])
 FT_WD = float(FT["weight_decay"])
+AUGMENT = bool(FT.get("augment_smiles", True))
 # Harmonogram LR zależy od reguły stopu. Przy STOP_RULE = "fixed" (dokładnie max_epochs epok) cosine opada do zera w ostatniej epoce.
 # Przy early stoppingu liczba epok nie jest znana z góry, więc cosine rozpisany na max_epochs nie zdążyłby opaść; tu stały LR po rozgrzewce.
 LR_SCHEDULER = "cosine"                            # reguła "fixed"
@@ -145,19 +148,25 @@ def build_report():
     os.makedirs(OUT_DIR, exist_ok=True)
     df.to_csv(os.path.join(OUT_DIR, "summary.csv"), index=False)
     cols = ["run", "lr", "best_epoch", "train_min", "val_eval_loss", "val_valid", "val_exact", "val_len_ok",
-            "val_type_ok", "val_novel", "test_valid", "test_exact", "test_exact_any", "test_exact_ceiling", "test_top5",
-            "test_top5_any", "test_len_ok", "test_type_ok",
+            "val_type_ok", "val_span_ok", "val_novel", "test_valid", "test_exact", "test_exact_any", "test_exact_ceiling", "test_top5",
+            "test_top5_any", "test_len_ok", "test_type_ok", "test_span_ok",
             "test_all_ok", "test_sample_all_ok", "test_sample_unique", "test_sample_novel", "test_sample_distinct_ok"]
+    quality = ["run", "test_sa_mean", "test_ref_sa_mean", "test_rot_ratio_mean", "test_ref_rot_ratio_mean", "test_hbd_mean",
+               "test_ref_hbd_mean", "test_pains", "test_ref_pains"]
     best = df.iloc[0]
     text = ["# Fine-tuning - podsumowanie", "",
             "Sortowanie po val_eval_loss (wybór modelu po walidacji; test tylko do raportu).", "",
             df_to_md(df[[c for c in cols if c in df.columns]]), "",
+            "Jakość chemiczna wygenerowanych linkerów (test, generacja zachłanna; *ref_* = te same wskaźniki dla linkerów z bazy):", "",
+            df_to_md(df[[c for c in quality if c in df.columns]]), "",
             f"- Najlepszy wg walidacji: **{best['run']}** (val_eval_loss {best['val_eval_loss']:.3f})", "",
             "Uwagi: *_exact to dokładne odtworzenie linkera z bazy (łatwa metryka, bo splity mają przecieki); to samo wejście "
             "(warhead + E3) bywa w danych z kilkoma różnymi linkerami, więc exact ma sufit `test_exact_ceiling` poniżej 100%, a *_any "
-            "liczy trafienie w którykolwiek znany linker dla tej pary (top5_any analogicznie dla beam search); "
+            "liczy trafienie w którykolwiek znany linker dla tej pary (top5_any analogicznie dla beam search); span_ok to zgodność z [SPAN_n] "
+            "(liczba wiązań między punktami przyłączenia), a sa/rot_ratio/hbd/pains to jakość chemiczna (SA: niżej = łatwiejsza synteza; "
+            "pains: ułamek linkerów z motywem PAINS; porównuj z kolumnami ref_); "
             "sample_* mierzą próbkowanie wielu linkerów na zapytanie, a sample_all_ok to linker poprawny, zgodny z "
-            "[L_n] i [LINK_x] oraz możliwy do podstawienia między warhead i E3."]
+            "[L_n], [LINK_x] i [SPAN_n] oraz możliwy do podstawienia między warhead i E3."]
     with open(os.path.join(OUT_DIR, "summary.md"), "w", encoding="utf-8") as f:
         f.write("\n".join(text))
     print("\n".join(text))
@@ -179,7 +188,7 @@ def run_finetune(run, lr, run_name, raw, rows, train_linkers, cache):
         tag = f"{model_type}_{tok_type}"
         cache.clear()
         cache.update(key=key, tokenizer=tokenizer, add_eos=add_eos,
-                     train_ds=tokenize_dataset(raw["train"], process_fn, NUM_PROC, f"train {tag}"),
+                     train_ds=build_train_dataset(raw["train"], tokenizer, max_in, max_tgt, NUM_PROC, f"train {tag}", AUGMENT, SEED),
                      val_ds=tokenize_dataset(raw["val"], process_fn, NUM_PROC, f"val {tag}"))
     tokenizer, add_eos = cache["tokenizer"], cache["add_eos"]
 

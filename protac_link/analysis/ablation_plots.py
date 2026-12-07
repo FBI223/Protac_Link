@@ -56,6 +56,8 @@ LABELS = {
     "no_tgt": "bez tokenu celu",
     "no_e3_tgt": "bez E3 i celu",
     "no_len_type": "bez długości i typu",
+    "no_span": "bez rozpiętości [SPAN]",
+    "no_augment": "bez augmentacji SMILES",
     "no_cond": "bez żadnych tokenów",
     "no_dropout": "bez dropoutu tokenów",
     "pretrained_25pct": "pretrained, 25% danych",
@@ -78,7 +80,7 @@ METRICS = [("test_all_ok", "all_ok (%)"), ("test_exact", "exact (%)"), ("test_le
 
 
 # Metryki, które baseline_freq spełnia z konstrukcji (wybiera linker o zadanej długości i typie) - nie porównujemy po nich
-BY_CONSTRUCTION = {"baseline_freq": {"test_all_ok", "test_len_ok", "test_type_ok", "all_ok", "len_ok", "type_ok"}}
+BY_CONSTRUCTION = {"baseline_freq": {"test_all_ok", "test_len_ok", "test_type_ok", "test_span_ok", "all_ok", "len_ok", "type_ok", "span_ok"}}
 
 
 def label(v):

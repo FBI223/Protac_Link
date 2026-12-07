@@ -249,7 +249,7 @@ def main():
             g = ft[ft["split"] == sp]
             if len(g):
                 auto = {c: float(round(100 * g["input"].str.contains(t, regex=False).mean(), 1))
-                        for c, t in (("L_AUTO", "[L_AUTO]"), ("LINK_AUTO", "[LINK_AUTO]"), ("E3_ANY", "[E3_ANY]"), ("TGT_ANY", "[TGT_ANY]"))}
+                        for c, t in (("L_AUTO", "[L_AUTO]"), ("LINK_AUTO", "[LINK_AUTO]"), ("SPAN_AUTO", "[SPAN_AUTO]"), ("E3_ANY", "[E3_ANY]"), ("TGT_ANY", "[TGT_ANY]"))}
                 report += [f"- {sp}: udział tokenów neutralnych w wejściu (%): {auto}"]
         report += ["", "_Tokeny neutralne pojawiają się w train przez dropout (ok. 10% każdego) oraz z łączenia rzadkich kategorii; "
                        "val i test mają zwykle pełne tokeny._", ""]

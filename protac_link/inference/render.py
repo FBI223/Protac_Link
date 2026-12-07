@@ -69,6 +69,7 @@ def stats_table(cases):
                      "greedy_all_ok": pct(x["all_ok"] for x in greedy),
                      "greedy_len_ok": pct(x["len_ok"] for x in greedy if x["len_ok"] is not None),
                      "greedy_type_ok": pct(x["type_ok"] for x in greedy if x["type_ok"] is not None),
+                     "greedy_span_ok": pct(x["span_ok"] for x in greedy if x.get("span_ok") is not None),
                      "greedy_identyczny_z_baza": pct(x["is_ref"] for x in greedy),
                      "probki_all_ok": pct(x["all_ok"] for x in smp),
                      "probki_nowe": pct(x["novel"] for x in valid_smp)})
@@ -119,7 +120,7 @@ def verdict_text(smp):
     if not smp["valid"]:
         return "✗ niepoprawny linker"
     base = f"linker: {smp['n_atoms']} at., {smp['type']}"
-    flags = [("długość", smp["len_ok"]), ("typ", smp["type_ok"]), ("złożenie", smp["asm"])]
+    flags = [("długość", smp["len_ok"]), ("typ", smp["type_ok"]), ("rozpiętość", smp.get("span_ok")), ("złożenie", smp["asm"])]
     marks = " ".join(f"{n} {'✓' if v else '✗'}" for n, v in flags if v is not None)
     return f"{base}\n{marks}  →  {'✓ OK' if smp['all_ok'] else '✗ nie spełnia'}"
 
@@ -193,7 +194,7 @@ def sample_card(case, s, idx):
     title = "wynik zachłanny (greedy)" if greedy else f"próbka {idx}"
     desc = f"linker: {x['n_atoms']} at., {x['type']}" if x["valid"] else "niepoprawny linker"
     badges = [_b("poprawny SMILES", x["valid"]), _b("długość zgodna z [L_n]", x["len_ok"]), _b("typ zgodny z [LINK_x]", x["type_ok"]),
-              _b("pasuje między warhead i E3", x["asm"]),
+              _b("rozpiętość zgodna z [SPAN_n]", x.get("span_ok")), _b("pasuje między warhead i E3", x["asm"]),
               _b("nowy (spoza train)" if x["novel"] else "znany z train", "info") if x["valid"] else ""]
     if x["is_ref"]:
         badges.append(_b("= linker z bazy", "info"))
@@ -237,14 +238,14 @@ def write_html(data, df, summary_png, path):
 <div class="meta">split: {meta['split']} · ziarno {meta['seed']} · wyników na scenariusz: {meta['samples']} (1 zachłanny + próbkowane, T={meta['temperature']}, top-p {meta['top_p']}) · {meta['date']}</div>
 {role_legend_html()}
 <p class="note"><b>Jak czytać.</b> Model dostaje warhead i ligand E3 z punktami przyłączenia (*) oraz tokeny sterujące
-([L_n] długość linkera, [LINK_x] typ, [E3_x] klasa ligazy, [TGT_x] klasa celu) i generuje linker. Każdy scenariusz to inna kombinacja
+([L_n] długość linkera, [LINK_x] typ, [SPAN_n] rozpiętość = liczba wiązań między punktami przyłączenia, [E3_x] klasa ligazy, [TGT_x] klasa celu) i generuje linker. Każdy scenariusz to inna kombinacja
 tokenów dla tej samej pary. Rysunek przedstawia PROTAC złożony z warheadu, wygenerowanego linkera i ligandu E3 (kolory jak w legendzie).
 Zielona ramka = wynik spełnia warunki (all_ok), czerwona = nie; znaczki ✓/✗/– mówią, który warunek jest spełniony, a – oznacza,
 że warunku nie podano w tokenach (np. [L_AUTO]).</p>
 <h2>Podsumowanie scenariuszy</h2>
 <img class="sum" src="data:image/png;base64,{img}">
 {df_html(df.round(1))}
-<p class="note">Kolumny w %: greedy_* = wynik zachłanny, probki_* = wyniki próbkowane; greedy_len_ok / type_ok liczone tylko tam, gdzie scenariusz podaje długość / typ.</p>"""
+<p class="note">Kolumny w %: greedy_* = wynik zachłanny, probki_* = wyniki próbkowane; greedy_len_ok / type_ok / span_ok liczone tylko tam, gdzie scenariusz podaje długość / typ / rozpiętość.</p>"""
     body = "\n".join(case_html(c) for c in data["cases"])
     with open(path, "w", encoding="utf-8") as f:
         f.write(f"<!DOCTYPE html><html lang='pl'><head><meta charset='utf-8'><title>Inferencja {html.escape(meta['model'])}</title>"

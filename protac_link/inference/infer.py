@@ -12,16 +12,19 @@ Uruchomienie (z korzenia projektu; albo przyciskiem Run w PyCharm, ustawienia w 
 Przypadek = (warhead z jednym '*', ligand E3 z jednym '*', opcjonalnie prawdziwy linker z bazy). Domyślnie przypadki bierzemy
 ze zbioru TEST (model ich nie widział), po jednym na klasę celu, żeby zobaczyć różne cele białkowe.
 
-Scenariusz = zestaw tokenów w wejściu modelu  [L_n] [LINK_x] [E3_x] [TGT_x]  warhead <SEP> E3:
-    auto          bez żadnych wskazówek ([L_AUTO] [LINK_AUTO] [E3_ANY] [TGT_ANY])
+Scenariusz = zestaw tokenów w wejściu modelu  [L_n] [LINK_x] [SPAN_n] [E3_x] [TGT_x]  warhead <SEP> E3:
+    auto          bez żadnych wskazówek ([L_AUTO] [LINK_AUTO] [SPAN_AUTO] [E3_ANY] [TGT_ANY])
     dlugosc       tylko prawdziwa długość linkera
     dlugosc_typ   prawdziwa długość + prawdziwy typ linkera
+    rozpietosc    tylko prawdziwa rozpiętość [SPAN_n] (liczba wiązań między punktami przyłączenia; bez długości i typu)
+    rozpietosc+N / rozpietosc-N   rozpiętość przesunięta o N wiązań, reszta bez wskazówek
     pelne         wszystkie tokeny prawdziwe (tak jak w danych treningowych)
     typ_<X>       prawdziwa długość, WYMUSZONY typ linkera X (PEG, ALKYL, CYCLIC, LINEAR), reszta prawdziwa
-    dlugosc+N / dlugosc-N   długość przesunięta o N atomów względem prawdziwej, reszta prawdziwa
+    dlugosc+N / dlugosc-N   długość przesunięta o N atomów względem prawdziwej, reszta prawdziwa (rozpiętość bez wskazówki)
     cel_<X>       jak 'pelne', ale klasa celu zamieniona na X (KINASE, NUCLEAR, EPIGENETIC, BCL2, RAS_TF, OTHER)
     e3_<X>        jak 'pelne', ale klasa ligazy zamieniona na X (CRBN, VHL, IAP, MDM2, OTHER)
-  grupy: typy = typ_PEG typ_ALKYL typ_CYCLIC typ_LINEAR | dlugosci = dlugosc-3 dlugosc+3 | cele = cel_<wszystkie klasy>
+  grupy: typy = typ_PEG typ_ALKYL typ_CYCLIC typ_LINEAR | dlugosci = dlugosc-3 dlugosc+3 | rozpietosci = rozpietosc-2 rozpietosc+2
+         cele = cel_<wszystkie klasy>
          e3 = e3_<wszystkie klasy>
 
 Wynik w inference_runs/<nazwa>/:  results.json (wszystko, co potrzebne do rysowania), results.csv (tabela), a potem automatycznie
@@ -41,7 +44,8 @@ from transformers import set_seed
 
 from protac_link.common.chem import canon, mol_or_none
 from protac_link.common.config import abspath, finetune_paths, load_config
-from protac_link.common.protac_format import E3_TOKENS, LINK_TOKENS, TGT_TOKENS, build_input, e3_class, linker_type
+from protac_link.common.protac_format import (E3_TOKENS, LINK_TOKENS, SPAN_MAX, TGT_TOKENS, build_input, e3_class, linker_span,
+                                              linker_type)
 from protac_link.training.generation import build_prompts, check_sample, generate, parse_input
 from protac_link.training.models import MODEL_CLASSES
 from protac_link.training.train_utils import USE_CUDA, length_limits, load_tokenizer, make_preprocess
@@ -52,7 +56,7 @@ from protac_link.training.train_utils import USE_CUDA, length_limits, load_token
 MODEL = None                  # nazwa przebiegu (np. "bart_bpe_ft_lr1e-05") albo ścieżka; None = najlepszy wg val loss z summary.csv
 N_CASES = 6                   # ile przypadków z testu (po jednym na klasę celu, potem uzupełniane)
 TARGET_CLASS_FILTER = None    # np. "KINASE": tylko przypadki z tą klasą celu
-SCENARIOS = ["auto", "dlugosc_typ", "pelne", "typy", "dlugosci"]
+SCENARIOS = ["auto", "dlugosc_typ", "rozpietosc", "pelne", "typy", "dlugosci"]
 SAMPLES = 4                   # wyników na scenariusz: 1 zachłanny + (SAMPLES-1) próbkowanych
 TEMPERATURE = 1.0             # temperatura próbkowania (wyższa = bardziej różnorodnie, ale więcej błędów)
 TOP_P = 0.95
@@ -61,6 +65,7 @@ DEFAULT_LENGTH = 10           # długość używana, gdy przypadek własny nie m
 RUN_NAME = None               # nazwa katalogu wyników; None = <model>_<data i godzina>
 
 GROUPS = {"typy": ["typ_PEG", "typ_ALKYL", "typ_CYCLIC", "typ_LINEAR"], "dlugosci": ["dlugosc-3", "dlugosc+3"],
+          "rozpietosci": ["rozpietosc-2", "rozpietosc+2"],
           "cele": [f"cel_{c}" for c in TGT_TOKENS if c not in ("ANY",)], "e3": [f"e3_{c}" for c in E3_TOKENS if c not in ("ANY",)]}
 OUT_ROOT = abspath("inference_runs")
 
@@ -138,20 +143,22 @@ def cases_from_test(n, seed, target_class=None):
     cases = []
     for i, row in enumerate(picked, 1):
         _, _, warhead, e3 = parse_input(row["input"])
+        span = row.get("linker_span")
+        span = int(span) if pd.notna(span) else linker_span(row["target"])
         cases.append({"id": f"p{i}", "source": "test", "target_name": str(row.get("target_name", "")),
                       "tgt_class": row["warhead_type"], "e3_class": row["e3_class"], "link_type": row["linker_type"],
-                      "length": int(row["linker_len"]), "warhead": warhead, "e3": e3, "ref_linker": row["target"]})
+                      "length": int(row["linker_len"]), "span": span, "warhead": warhead, "e3": e3, "ref_linker": row["target"]})
     return cases
 
 
-def case_from_args(warhead, e3, tgt_class, e3_cls, length, link_type, name):
+def case_from_args(warhead, e3, tgt_class, e3_cls, length, link_type, name, span=None):
     """Przypadek własny z linii poleceń. Warhead i E3 muszą mieć po jednym '*' (punkt przyłączenia linkera)."""
     for label, smi in (("warhead", warhead), ("E3", e3)):
         m = mol_or_none(smi)
         if m is None or sum(a.GetAtomicNum() == 0 for a in m.GetAtoms()) != 1:
             raise SystemExit(f"{label}: SMILES musi być poprawny i mieć dokładnie jeden punkt przyłączenia '*': {smi}")
     return [{"id": "wlasny", "source": "własny", "target_name": name or "", "tgt_class": tgt_class or "ANY",
-             "e3_class": e3_cls or e3_class(e3), "link_type": link_type or "AUTO", "length": length,
+             "e3_class": e3_cls or e3_class(e3), "link_type": link_type or "AUTO", "length": length, "span": span,
              "warhead": warhead, "e3": e3, "ref_linker": None}]
 
 
@@ -164,7 +171,8 @@ def expand_scenarios(names, case):
     for n in names:
         for s in GROUPS.get(n, [n]):
             same = s in (f"cel_{case['tgt_class']}", f"e3_{case['e3_class']}", f"typ_{case['link_type']}")
-            if not same and s not in out:
+            no_span = s.startswith("rozpietosc") and not case.get("span")          # przypadek bez znanej rozpiętości
+            if not same and not no_span and s not in out:
                 out.append(s)
     return out
 
@@ -176,16 +184,23 @@ def scenario_input(case, name):
             "e3": case["e3_class"] if case["e3_class"] in E3_TOKENS else "ANY",
             "tgt": case["tgt_class"] if case["tgt_class"] in TGT_TOKENS else "ANY"}
     # domyślnie wszystko prawdziwe; scenariusz nadpisuje wybrane pola
-    s = {"length": true_len, **true}
+    true_span = case.get("span") or "AUTO"
+    s = {"length": true_len, "span": true_span, **true}
     if name == "auto":
-        s = {"length": "AUTO", "link": "AUTO", "e3": "ANY", "tgt": "ANY"}
-        desc = "bez wskazówek: model sam wybiera długość, typ, a ligazę i cel odgaduje"
+        s = {"length": "AUTO", "link": "AUTO", "span": "AUTO", "e3": "ANY", "tgt": "ANY"}
+        desc = "bez wskazówek: model sam wybiera długość, typ i rozpiętość, a ligazę i cel odgaduje"
     elif name == "dlugosc":
-        s = {"length": true_len, "link": "AUTO", "e3": "ANY", "tgt": "ANY"}
+        s = {"length": true_len, "link": "AUTO", "span": "AUTO", "e3": "ANY", "tgt": "ANY"}
         desc = "tylko prawdziwa długość linkera"
     elif name == "dlugosc_typ":
-        s.update(e3="ANY", tgt="ANY")
-        desc = "prawdziwa długość i typ linkera, bez informacji o ligazie i celu"
+        s.update(e3="ANY", tgt="ANY", span="AUTO")
+        desc = "prawdziwa długość i typ linkera, bez informacji o rozpiętości, ligazie i celu"
+    elif name == "rozpietosc":
+        s = {"length": "AUTO", "link": "AUTO", "span": true_span, "e3": "ANY", "tgt": "ANY"}
+        desc = f"tylko prawdziwa rozpiętość [SPAN_{true_span}] (liczba wiązań między punktami przyłączenia)"
+    elif m := re.fullmatch(r"rozpietosc([+-]\d+)", name):
+        s = {"length": "AUTO", "link": "AUTO", "span": max(2, min(SPAN_MAX, int(true_span) + int(m.group(1)))), "e3": "ANY", "tgt": "ANY"}
+        desc = f"rozpiętość {s['span']} zamiast prawdziwej {true_span}"
     elif name == "pelne":
         desc = "wszystkie tokeny prawdziwe (jak w danych treningowych)"
     elif m := re.fullmatch(r"typ_([A-Z]+)", name):
@@ -193,6 +208,7 @@ def scenario_input(case, name):
         desc = f"wymuszony typ linkera {m.group(1)}"
     elif m := re.fullmatch(r"dlugosc([+-]\d+)", name):
         s["length"] = max(4, min(30, true_len + int(m.group(1))))
+        s["span"] = "AUTO"                                  # przesunięta długość nie pasuje do prawdziwej rozpiętości
         desc = f"długość {s['length']} zamiast prawdziwej {true_len}"
     elif m := re.fullmatch(r"cel_([A-Z0-9_]+)", name):
         s["tgt"] = m.group(1)
@@ -206,7 +222,7 @@ def scenario_input(case, name):
         if s[fam] not in table:
             raise SystemExit(f"Scenariusz '{name}': nieznana wartość {s[fam]} (dostępne: {list(table)})")
     inp = build_input(s["length"] if s["length"] != "AUTO" else 0, case["warhead"], case["e3"], link_type=s["link"],
-                      e3_cls=s["e3"], length_token="AUTO" if s["length"] == "AUTO" else None, tgt_cls=s["tgt"])
+                      e3_cls=s["e3"], length_token="AUTO" if s["length"] == "AUTO" else None, tgt_cls=s["tgt"], span=s["span"])
     return inp, desc
 
 
@@ -247,11 +263,12 @@ def run_inference(model, tokenizer, cases, scenario_names, train_linkers, max_in
             chk = check_sample(inp, linker, train_linkers)
             n_atoms, ltype = describe(linker)
             samples.append({"kind": kind, "linker": linker, "valid": bool(chk["valid"]), "len_ok": chk["len_ok"],
-                            "type_ok": chk["type_ok"], "asm": bool(chk["asm"]), "all_ok": bool(chk["all_ok"]),
+                            "type_ok": chk["type_ok"], "span_ok": chk["span_ok"], "span": linker_span(linker),
+                            "asm": bool(chk["asm"]), "all_ok": bool(chk["all_ok"]),
                             "novel": bool(chk["novel"]), "n_atoms": n_atoms, "type": ltype,
                             "is_ref": bool(ref and chk["canon"] == ref)})
         case["scenarios"].append({"name": name, "desc": desc, "input": inp,
-                                  "tokens": " ".join(t for t in inp.split() if re.match(r"\[(L_|LINK_|E3_|TGT_)", t)),
+                                  "tokens": " ".join(t for t in inp.split() if re.match(r"\[(L_|LINK_|SPAN_|E3_|TGT_)", t)),
                                   "samples": samples})
     return cases
 
@@ -285,6 +302,7 @@ def main():
     ap.add_argument("--e3-class")
     ap.add_argument("--length", type=int, default=DEFAULT_LENGTH)
     ap.add_argument("--link-type")
+    ap.add_argument("--span", type=int, help="rozpiętość [SPAN_n] dla przypadku własnego (liczba wiązań między punktami przyłączenia)")
     ap.add_argument("--name", help="nazwa celu dla przypadku własnego (tylko opis)")
     ap.add_argument("--no-render", action="store_true", help="tylko results.json/csv, bez HTML i PNG")
     args = ap.parse_args()
@@ -299,7 +317,7 @@ def main():
     print(f"Model: {model_dir} ({mtype}, urządzenie: {next(model.parameters()).device})")
 
     if args.warhead and args.e3:
-        cases = case_from_args(args.warhead, args.e3, args.target_class, args.e3_class, args.length, args.link_type, args.name)
+        cases = case_from_args(args.warhead, args.e3, args.target_class, args.e3_class, args.length, args.link_type, args.name, args.span)
     else:
         cases = cases_from_test(args.n_cases, args.seed, args.target_class)
     train_linkers = {canon(t) for t in pd.read_csv(finetune_paths(cfg).train)["target"]} - {None}   # do oceny „nowy linker”
