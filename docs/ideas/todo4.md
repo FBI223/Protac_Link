@@ -1,0 +1,7 @@
+Co można ulepszyć (Kroki do absolutnego "State-of-the-Art"):
+
+SMILES Data Augmentation (Randomizacja SMILES): Zapisując cząsteczki z ChEMBL, RDKit domyślnie generuje "kanoniczny" SMILES (zawsze ten sam ciąg znaków dla danej struktury). W chemii obliczeniowej gigantyczny skok jakości (często o 20-30% w poprawności chemicznej generowanych struktur) osiąga się poprzez podawanie tej samej cząsteczki na różne sposoby (tzw. SMILES Randomization), np. zaczynając zapis od innego atomu w pierścieniu. Warto o tym pomyśleć, jeśli modele będą miały wysoką stratę walidacyjną.
+
+Problem z poprawnością chemiczną (SELFIES): Modele językowe pracujące na SMILES czasami generują "halucynacje" – np. otwierają pierścień aromatyczny cyfrą 1, ale zapominają go zamknąć. Jeśli zauważysz ten problem przy generowaniu PROTAC-ów, optymalnym krokiem będzie zmiana formatu ze SMILES na SELFIES (Self-Referencing Embedded Strings), który matematycznie gwarantuje 100% walidacji chemicznej (każdy wygenerowany ciąg da się narysować).
+
+Dodatkowe warunkowanie właściwości (Property Conditioning): Obecnie modelujesz tylko długość ([L_10]). W przyszłości możesz łatwo rozbudować skrypt data_prep.py o liczenie innych właściwości i dodać do tokenizatora znaczniki takie jak [LogP_HIGH] czy [TPSA_LOW], co pozwoli modelowi uczyć się generowania łączników o lepszej przenikalności przez błony komórkowe.

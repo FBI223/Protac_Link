@@ -1,0 +1,97 @@
+# Jedyne źródło parametrów projektu. Ścieżki są względem folderu z tym plikiem (korzenia projektu).
+# Skrypty mają u góry sekcję USTAWIENIA, ale tylko do sterowania uruchomieniem (tryb, filtry, zapis); parametry uczenia są TYLKO tutaj.
+data:
+  # --- Pretraining: cięcie ChEMBL (protac_link/data/data_prep.py) ---
+  raw_chembl: "DATASETS/chembl_37_chemreps.txt.gz"
+  pretrain_data: "DATASETS/pretraining_dataset.csv"   # wynik data_prep.py; wejście pretrain.py i tokenizerów
+  num_proc: 30                  # procesy data_prep.py i convert_databases.py (przy ~16 GB RAM w WSL 30 grozi swapem)
+  num_augmentations: 1          # ile LOSOWYCH wariantów wejścia (oprócz kanonicznego); target zawsze kanoniczny
+  max_combos_per_molecule: 10   # ile POPRAWNYCH cięć na cząsteczkę
+  max_tries_per_molecule: 100   # limit prób losowych par wiązań na cząsteczkę
+  min_mol_atoms: 25             # min. liczba ciężkich atomów całej cząsteczki
+  min_anchor_atoms: 8           # min. rozmiar kotwicy (warhead / ligand E3)
+  min_linker_atoms: 4           # w bazach PROTAC najkrótszy linker ma 4 atomy; krótsze to 15%+ pretreningu bez odpowiednika w zadaniu
+  max_linker_atoms: 30          # obowiązuje też w fine-tuningu (linkery spoza zakresu są odrzucane)
+  token_dropout: 0.1            # ułamek przykładów, w których KAŻDY token sterujący ([L_n], [LINK_x], [E3_x], [TGT_x]) jest zastępowany
+                                # wariantem AUTO/ANY (pretraining i train fine-tuningu); model uczy się też wejścia bez wskazówek
+  # Wykluczanie PROTAC-ów z ChEMBL w pretrainingu (wyciek do val/test fine-tuningu); flaga --exclude w data_prep ma pierwszeństwo:
+  #   none  - bez wykluczania | exact - cząsteczki identyczne z PROTAC-ami z baz (datasets niżej)
+  #   like  - exact + cząsteczki podobne do PROTAC-ów (motyw ligandu E3: glutarimid/hydroksyprolina, >= 40 atomów)
+  exclude: "like"
+
+  # --- Fine-tuning: bazy PROTAC ---
+  # convert_databases.py rozkłada PROTAC-i z DATASETS/<baza>/ na warhead / E3 / linker i zapisuje DATASETS/unified/*.csv
+  databases_root: "DATASETS"
+  datasets:                     # pliki z unified/ czytane przez prepare_finetune_data.py
+    - "DATASETS/unified/protac_db.csv"
+    - "DATASETS/unified/protacpedia.csv"
+    - "DATASETS/unified/tpddb.csv"
+    - "DATASETS/unified/tack.csv"
+  output_file: "DATASETS/finetune_dataset_1d.csv"   # całość z kolumną split; obok powstają _train.csv, _val.csv, _test.csv
+
+  finetune_split:
+    # CHEMICZNY:   pair (nowe pary warhead+E3) | linker (nowe linkery) | warhead | warhead_scaffold (nowe rusztowania)
+    # BIOLOGICZNY: target (nowe białka docelowe) | e3 (nowa klasa ligazy, np. test_groups: ["VHL"])
+    # random - bez kontroli wycieków (tylko porównawczo)
+    strategy: "target"
+    val_fraction: 0.1
+    test_fraction: 0.1
+    max_group_fraction: 0.25    # grupa (np. jeden cel) większa niż tyle docelowego rozmiaru val/test zostaje w train; null = bez limitu
+    search_trials: 3000         # >0: sprawdź tyle układów grup i wybierz ten, w którym val/test mają skład klas najbliższy całości (0 = jedno losowanie)
+    balance_columns: ["warhead_type", "e3_class", "linker_type"]   # kategorie, których rozkład ma być podobny w train, val i test
+    seed: 42
+    # test_groups: ["VHL"]        # opcjonalnie: jawnie wskaż grupy do testu (dla target / e3 / warhead_scaffold...); dla target to etykieta grupy, np. "U:O60885"
+    # val_groups: []
+
+  # Tokeny sterujące w wejściu: [L_n] [LINK_x] [E3_x] [TGT_x] warhead <SEP> E3   (reguły w common/protac_format.py)
+  #   [L_n]/[L_AUTO] i [LINK_x] są też w pretreningu; [E3_x] i [TGT_x] tylko w fine-tuningu (ogólna chemia nie ma ligandów E3 ani celów)
+  finetune_conditioning:
+    min_token_count: 30         # kategoria rzadsza niż tyle -> [LINK_AUTO] / [E3_OTHER] / [TGT_OTHER]
+
+training:
+  pretrained_dir: "pretrained_models"
+  finetuned_dir: "finetuned_models"   # dla splitu innego niż 'pair' dostaje sufiks, np. finetuned_models_target
+
+  # Modele używane przez pretrain.py, finetune.py i ablation.py. Obsługiwany jest BART (6+6 warstw, ok. 47 mln parametrów).
+  models:
+    - type: "bart"
+      tokenizer: "bpe"
+
+  # Pretraining (pretrain.py)
+  pretraining:
+    batch_size: 512               # EFEKTYWNY batch (po akumulacji gradientu)
+    per_device_batch_size: 256    # batch na kartę; przy pamięci blisko limitu zmniejsz (np. 128) - reszta pójdzie w akumulację
+    length_bucketing: true        # batche z przykładów o podobnej długości (mniej paddingu, mniej pamięci)
+    eval_batch_size: 256
+    # Limity długości w tokenach. Dłuższe przykłady są ODRZUCANE (nie obcinane - obcięta kotwica psuje parę wejście-target).
+    # BART ma 256 pozycji (models.py).
+    max_input_tokens: 127
+    max_target_tokens: 127
+    epochs: 1
+    learning_rate: 0.0003         # wybrany wcześniej screeningiem LR (1 mln próbek, 1 epoka); 6e-4 i więcej się rozbiega
+    weight_decay: 0.01
+    warmup_ratio: 0.03
+    lr_scheduler: "cosine"
+    # Ile danych użyć: liczba (np. 8000000), ułamek (np. 0.5 = 50% pliku) albo null = wszystko.
+    max_train_samples: null
+    eval_samples: 20000           # mały zbiór walidacyjny (loss); bloki całych cząsteczek rozłączne z train
+    num_proc: 30                  # procesy tokenizacji
+    dataloader_num_workers: 8
+    seed: 42
+
+  # Fine-tuning (finetune.py) i ablacja (analysis/ablation.py): wszystkie parametry uczenia w jednym miejscu
+  finetune:
+    batch_size: 64                # efektywny batch
+    per_device_batch_size: 64     # batch na kartę; reszta w akumulacji gradientu (przy braku pamięci GPU zmniejsz)
+    learning_rates: [0.00001, 0.00003]   # każdy LR to osobny przebieg; ablacja bierze ten z najniższym val loss
+    scratch_learning_rate: 0.0003 # LR modelu bez pretreningu w ablacji (losowe wagi zwykle wymagają wyższego)
+    epochs: 20                    # maks. epok (early stopping zatrzyma wcześniej); przy STOP_RULE="fixed" w ablacji dokładna liczba epok
+    patience: 5                   # epoki bez poprawy val loss, po których early stopping kończy trening
+    warmup_ratio: 0.05
+    weight_decay: 0.01
+
+# Tokenizer BPE (tokenization/build_tokenizers.py)
+tokenizer:
+  sample_rows: 1000000     # ile losowych wierszy pretrainingu trafia do korpusu
+  bpe_vocab_size: 5000     # warto porównać 1500-2000 (mniej rzadkich, niedotrenowanych tokenów)
+  seed: 42

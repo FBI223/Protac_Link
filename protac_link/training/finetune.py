@@ -1,0 +1,267 @@
+"""
+Fine-tuning pretrenowanego modelu (BART) na bazach PROTAC. Uruchamiasz przyciskiem Run w PyCharm albo
+`python -m protac_link.training.finetune` (z korzenia projektu). Sterowanie uruchomieniem jest w sekcji USTAWIENIA poniżej;
+parametry uczenia (LR, epoki, batch, patience), modele, tokenizery i ścieżki bierze z config.yaml (training.finetune).
+
+Wejście:  pretrained_models/<model>_<tokenizer>_pretrained   (z pretrain.py)
+          DATASETS/finetune_dataset_1d_{train,val,test}.csv   (z prepare_finetune_data.py)
+          tokenizer_<tokenizer>                               (ten sam, który był użyty w pretreningu!)
+Wyjście:  finetuned_models[_<split>]/<model>_<tokenizer>_ft_lr<LR>/   (najlepszy model wg eval_loss na walidacji + tokenizer)
+          finetuned_models[_<split>]/results/*.json                   (metryki każdego przebiegu)
+          finetuned_models[_<split>]/summary.md / summary.csv         (tabela podsumowująca)
+Dla splitu innego niż 'pair' wyniki trafiają do osobnego katalogu (np. finetuned_models_target) i niczego nie nadpisują.
+
+Format wejścia modelu: [L_n] [LINK_x] [E3_x] [TGT_x] warhead* <SEP> E3*  ->  linker (dwa punkty przyłączenia '*').
+
+Trening: najlepsza epoka wybierana po eval_loss na walidacji, zatrzymanie po `patience` epokach bez poprawy (config.yaml).
+Ocena po treningu (walidacja i test): generacja zachłanna (ważność, dokładne odtworzenie, zgodność długości i typu,
+nowość linkera względem train, możliwość podstawienia między warhead i E3), beam search (top-k) oraz próbkowanie wielu
+linkerów na zapytanie (różnorodność i nowość - to jest właściwa jakość generatora; patrz generation.py).
+Test jest liczony po wyborze modelu na walidacji; nie służy do strojenia. Przebiegi z gotowym wynikiem są pomijane.
+"""
+import glob
+import json
+import math
+import os
+import time
+
+import pandas as pd
+import torch
+from datasets import load_dataset
+from transformers import EarlyStoppingCallback, set_seed
+
+from protac_link.common.chem import canon
+from protac_link.common.config import abspath, finetune_paths, load_config
+from protac_link.training.generation import evaluate_generation, random_subset
+from protac_link.training.models import MODEL_CLASSES
+from protac_link.training.train_utils import (LengthBucketTrainer, batch_plan, check_position_limits, df_to_md,
+                                              free_memory, get_lengths, length_limits, load_tokenizer, make_collator,
+                                              make_preprocess, make_training_args, tokenize_dataset)
+
+# ----------------------------------------------------------------------
+# USTAWIENIA (edytuj tutaj; reszta parametrów w config.yaml)
+# ----------------------------------------------------------------------
+MODE = "train"                 # "train" = trenuj i oceń; "report" = tylko odbuduj tabelę z zapisanych wyników
+ONLY = []                      # filtr przebiegów (podciągi nazw), np. ["bart"] albo ["bart_bpe_ft_lr1e-05"]; [] = wszystkie
+RECOMPUTE = False              # True = policz od nowa także przebiegi z gotowym wynikiem
+
+VAL_GEN_SAMPLES = 1000         # ile przykładów walidacji do oceny generacji (None = wszystkie)
+TEST_GEN_SAMPLES = None        # ile przykładów testu do oceny generacji (None = wszystkie)
+TOPK_BEAMS = 5                 # beam search: top-k odtworzenia (tylko na teście; 1 = pomiń)
+SAMPLE_PROMPTS = 200           # ile zapytań z testu do próbkowania wielu linkerów (0 = pomiń)
+SAMPLES_PER_PROMPT = 10        # ile linkerów próbkować na jedno zapytanie
+GEN_KW = dict(batch_size=128, max_new=64, temperature=1.0, top_p=0.95)   # max_new: linker <= 30 atomów, p99 targetu to 8 tokenów
+SAVE_MODEL = True              # zapis najlepszego modelu do finetuned_models/<przebieg>/
+NUM_PROC = 8                   # procesy tokenizacji (zbiory są małe)
+NUM_WORKERS = 4                # procesy dataloadera
+
+# ----------------------------------------------------------------------
+# Konfiguracja (bez efektów ubocznych - importuje to też analysis/ablation.py)
+# ----------------------------------------------------------------------
+CFG = load_config()
+TRAIN_CFG = CFG["training"]
+PT = TRAIN_CFG["pretraining"]
+FT = TRAIN_CFG["finetune"]                                     # parametry uczenia: wyłącznie z config.yaml (training.finetune)
+FT_BATCH = int(FT["batch_size"])
+PER_DEVICE_BATCH = int(FT["per_device_batch_size"])
+FT_LRS = [float(x) for x in FT["learning_rates"]]
+EPOCHS = int(FT["epochs"])
+PATIENCE = int(FT["patience"])
+WARMUP_RATIO = float(FT["warmup_ratio"])
+FT_WD = float(FT["weight_decay"])
+# Harmonogram LR zależy od reguły stopu. Przy STOP_RULE = "fixed" (dokładnie max_epochs epok) cosine opada do zera w ostatniej epoce.
+# Przy early stoppingu liczba epok nie jest znana z góry, więc cosine rozpisany na max_epochs nie zdążyłby opaść; tu stały LR po rozgrzewce.
+LR_SCHEDULER = "cosine"                            # reguła "fixed"
+LR_SCHEDULER_EARLY_STOP = "constant_with_warmup"   # reguła "val_loss" (early stopping)
+EVAL_BS = PT.get("eval_batch_size", 256)
+LENGTH_BUCKETING = PT.get("length_bucketing", True)
+SEED = PT.get("seed", 42)
+PRETRAINED_DIR = abspath(TRAIN_CFG.get("pretrained_dir", "pretrained_models"))
+DATA = finetune_paths(CFG)                                      # pliki train/val/test i nazwa splitu
+OUT_DIR = abspath(TRAIN_CFG.get("finetuned_dir", "finetuned_models")) + DATA.suffix
+RESULTS_DIR = os.path.join(OUT_DIR, "results")
+
+
+def check_split_matches_config():
+    config_split = CFG["data"].get("finetune_split", {}).get("strategy", "pair")
+    if config_split != DATA.split:
+        raise SystemExit(f"W config.yaml jest finetune_split.strategy = '{config_split}', ale pliki z danymi mają split "
+                         f"'{DATA.split}'. Uruchom prepare_finetune_data.py (albo przywróć strategię w config.yaml).")
+    print(f"[split] dane: '{DATA.split}' | wyniki fine-tuningu: {OUT_DIR}")
+
+
+# ----------------------------------------------------------------------
+# Trening z early stoppingiem (używa też analysis/ablation.py)
+# ----------------------------------------------------------------------
+def fit(model, tokenizer, train_ds, val_ds, *, lr, max_epochs, ckpt_dir, seed=SEED, patience=PATIENCE,
+        per_device_batch=PER_DEVICE_BATCH, run_name="", stop_rule="val_loss", **extra_args):
+    """
+    Trenuje model. Zwraca (trainer, słownik z czasem i epokami).
+    stop_rule:
+      "val_loss" - do `max_epochs` z early stoppingiem; po treningu wczytywany jest model z epoki o najniższym eval_loss,
+      "fixed"    - dokładnie `max_epochs` epok, bez early stoppingu i bez wyboru epoki; zostaje OSTATNI model.
+                   Przydatne w ablacji: wybór epoki po val loss mógłby faworyzować jeden z porównywanych wariantów.
+    """
+    if stop_rule not in ("val_loss", "fixed"):
+        raise ValueError(f"stop_rule musi być 'val_loss' albo 'fixed', jest: {stop_rule!r}")
+    fixed = stop_rule == "fixed"
+    pdb, accum, eff_bs = batch_plan(FT_BATCH, per_device_batch)
+    steps_per_epoch = math.ceil(len(train_ds) / eff_bs)
+    print(f"[{run_name}] batch: {pdb} na kartę x akumulacja {accum} = efektywny {eff_bs} | "
+          f"{steps_per_epoch} kroków/epokę, maks. {max_epochs} epok")
+    args = make_training_args(
+        ckpt_dir, lr=lr, scheduler=LR_SCHEDULER if fixed else LR_SCHEDULER_EARLY_STOP, warmup_steps=max(1, int(WARMUP_RATIO * steps_per_epoch * max_epochs)),
+        per_device_batch=pdb, accum=accum, eval_batch=EVAL_BS, weight_decay=FT_WD, epochs=max_epochs,
+        workers=NUM_WORKERS, seed=seed, eval_strategy="epoch", save_strategy="no" if fixed else "epoch", save_total_limit=1,
+        load_best_model_at_end=not fixed, metric_for_best_model="eval_loss", greater_is_better=False,
+        logging_steps=max(10, steps_per_epoch // 4), **extra_args)
+    trainer = LengthBucketTrainer(
+        train_lengths=get_lengths(train_ds) if LENGTH_BUCKETING else None,
+        model=model, args=args, train_dataset=train_ds, eval_dataset=val_ds,
+        processing_class=tokenizer, data_collator=make_collator(tokenizer, model),
+        callbacks=None if fixed else [EarlyStoppingCallback(early_stopping_patience=patience)])
+    t0 = time.time()
+    trainer.train()
+    info = {"train_min": round((time.time() - t0) / 60, 2)}
+    evals = [h for h in trainer.state.log_history if "eval_loss" in h]     # liczone przed końcową ewaluacją
+    best = trainer.state.best_metric
+    info["epochs_run"] = len(evals)
+    info["stop_rule"] = stop_rule
+    info["best_epoch"] = len(evals) if fixed else next((round(h.get("epoch", 0)) for h in evals if best is not None and abs(h["eval_loss"] - best) < 1e-9), None)
+    info["val_eval_loss"] = float(trainer.evaluate()["eval_loss"])
+    return trainer, info
+
+
+# ----------------------------------------------------------------------
+# Raport
+# ----------------------------------------------------------------------
+def build_report():
+    files = sorted(glob.glob(os.path.join(RESULTS_DIR, "*.json")))
+    if not files:
+        print("Brak wyników do podsumowania.")
+        return
+    df = pd.DataFrame([json.load(open(f)) for f in files])
+    df = df.sort_values("val_eval_loss").reset_index(drop=True)   # wybór po walidacji, nie po teście
+    os.makedirs(OUT_DIR, exist_ok=True)
+    df.to_csv(os.path.join(OUT_DIR, "summary.csv"), index=False)
+    cols = ["run", "lr", "best_epoch", "train_min", "val_eval_loss", "val_valid", "val_exact", "val_len_ok",
+            "val_type_ok", "val_novel", "test_valid", "test_exact", "test_exact_any", "test_exact_ceiling", "test_top5",
+            "test_top5_any", "test_len_ok", "test_type_ok",
+            "test_all_ok", "test_sample_all_ok", "test_sample_unique", "test_sample_novel", "test_sample_distinct_ok"]
+    best = df.iloc[0]
+    text = ["# Fine-tuning - podsumowanie", "",
+            "Sortowanie po val_eval_loss (wybór modelu po walidacji; test tylko do raportu).", "",
+            df_to_md(df[[c for c in cols if c in df.columns]]), "",
+            f"- Najlepszy wg walidacji: **{best['run']}** (val_eval_loss {best['val_eval_loss']:.3f})", "",
+            "Uwagi: *_exact to dokładne odtworzenie linkera z bazy (łatwa metryka, bo splity mają przecieki); to samo wejście "
+            "(warhead + E3) bywa w danych z kilkoma różnymi linkerami, więc exact ma sufit `test_exact_ceiling` poniżej 100%, a *_any "
+            "liczy trafienie w którykolwiek znany linker dla tej pary (top5_any analogicznie dla beam search); "
+            "sample_* mierzą próbkowanie wielu linkerów na zapytanie, a sample_all_ok to linker poprawny, zgodny z "
+            "[L_n] i [LINK_x] oraz możliwy do podstawienia między warhead i E3."]
+    with open(os.path.join(OUT_DIR, "summary.md"), "w", encoding="utf-8") as f:
+        f.write("\n".join(text))
+    print("\n".join(text))
+    print(f"\nZapisano: {OUT_DIR}/summary.csv oraz summary.md")
+
+
+# ----------------------------------------------------------------------
+# Jeden przebieg
+# ----------------------------------------------------------------------
+def run_finetune(run, lr, run_name, raw, rows, train_linkers, cache):
+    model_type, tok_type = run["type"], run["tokenizer"]
+    set_seed(SEED)
+    max_in, max_tgt = length_limits(PT, run)
+
+    key = (model_type, tok_type, max_in, max_tgt)
+    if cache.get("key") != key:  # tokenizacja nie zależy od LR: liczymy raz na model
+        tokenizer = load_tokenizer(tok_type)
+        add_eos, process_fn = make_preprocess(tokenizer, max_in, max_tgt)
+        tag = f"{model_type}_{tok_type}"
+        cache.clear()
+        cache.update(key=key, tokenizer=tokenizer, add_eos=add_eos,
+                     train_ds=tokenize_dataset(raw["train"], process_fn, NUM_PROC, f"train {tag}"),
+                     val_ds=tokenize_dataset(raw["val"], process_fn, NUM_PROC, f"val {tag}"))
+    tokenizer, add_eos = cache["tokenizer"], cache["add_eos"]
+
+    model = trainer = None
+    try:
+        model = MODEL_CLASSES[model_type].from_pretrained(os.path.join(PRETRAINED_DIR, f"{model_type}_{tok_type}_pretrained"))
+        if model.get_input_embeddings().num_embeddings != len(tokenizer):
+            raise ValueError(f"Rozmiar słownika modelu ({model.get_input_embeddings().num_embeddings}) różni się od "
+                             f"tokenizera ({len(tokenizer)}): fine-tuning musi używać TEGO SAMEGO tokenizera co pretraining. "
+                             f"Jeśli przebudowałeś tokenizer po pretreningu, powtórz pretraining.")
+        check_position_limits(model, model_type, max_in, max_tgt)
+
+        trainer, info = fit(model, tokenizer, cache["train_ds"], cache["val_ds"], lr=lr, run_name=run_name,
+                            max_epochs=EPOCHS,
+                            ckpt_dir=os.path.join(OUT_DIR, "tmp", run_name),
+                            per_device_batch=PER_DEVICE_BATCH)
+        result = {"run": run_name, "model": model_type, "tokenizer": tok_type, "lr": lr, **info}
+
+        # Ocena generacji: walidacja (zachłannie) i test (zachłannie + beam + próbkowanie)
+        # losowe (ze stałym ziarnem), a nie pierwsze N wierszy: pliki val i test są ułożone wg baz, więc początek to jedna baza
+        val_rows = [rows["val"][i] for i in random_subset(len(rows["val"]), VAL_GEN_SAMPLES, SEED)]
+        test_rows = [rows["test"][i] for i in random_subset(len(rows["test"]), TEST_GEN_SAMPLES, SEED)]
+        gm = evaluate_generation(model, tokenizer, val_rows, add_eos, max_in, train_linkers, **GEN_KW)
+        result.update({f"val_{k}": v for k, v in gm.items()})
+        gm = evaluate_generation(model, tokenizer, test_rows, add_eos, max_in, train_linkers, topk=TOPK_BEAMS,
+                                 n_sample_prompts=SAMPLE_PROMPTS, samples_per_prompt=SAMPLES_PER_PROMPT, **GEN_KW)
+        result.update({f"test_{k}": v for k, v in gm.items()})
+
+        if SAVE_MODEL:
+            final_dir = os.path.join(OUT_DIR, run_name)
+            trainer.save_model(final_dir)
+            tokenizer.save_pretrained(final_dir)
+            print(f"[{run_name}] model zapisano w: {final_dir}")
+        with open(os.path.join(RESULTS_DIR, f"{run_name}.json"), "w") as f:
+            json.dump(result, f, indent=2)
+        print(json.dumps(result, indent=2))
+    finally:
+        del trainer, model
+        free_memory()
+
+
+# ----------------------------------------------------------------------
+def main():
+    os.makedirs(RESULTS_DIR, exist_ok=True)
+    if MODE == "report":
+        build_report()
+        return
+    check_split_matches_config()
+    for p in (DATA.train, DATA.val, DATA.test):
+        if not os.path.exists(p):
+            raise SystemExit(f"Brak pliku {p}: najpierw uruchom prepare_finetune_data.py.")
+
+    raw = {name: load_dataset("csv", data_files=path, split="train")
+           for name, path in (("train", DATA.train), ("val", DATA.val), ("test", DATA.test))}
+    rows = {k: list(zip(v["input"], v["target"])) for k, v in raw.items() if k != "train"}
+    train_linkers = {canon(t) for t in raw["train"]["target"]} - {None}
+    print(f"Fine-tuning: train={len(raw['train']):,}, val={len(raw['val']):,}, test={len(raw['test']):,} | "
+          f"unikalnych linkerów w train: {len(train_linkers):,}")
+
+    cache, failed = {}, []
+    for run in TRAIN_CFG["models"]:
+        base = f"{run['type']}_{run['tokenizer']}"
+        for lr in FT_LRS:
+            run_name = f"{base}_ft_lr{lr:g}"
+            if ONLY and not any(o in run_name for o in ONLY):
+                continue
+            if os.path.exists(os.path.join(RESULTS_DIR, f"{run_name}.json")) and not RECOMPUTE:
+                print(f"[{run_name}] już policzony - pomijam")
+                continue
+            if not os.path.isdir(os.path.join(PRETRAINED_DIR, f"{base}_pretrained")):
+                print(f"[{run_name}] brak pretrenowanego modelu w {PRETRAINED_DIR} - pomijam (najpierw pretrain.py)")
+                continue
+            print(f"\n{'=' * 60}\nFine-tuning: {run_name}\n{'=' * 60}")
+            try:
+                run_finetune(run, lr, run_name, raw, rows, train_linkers, cache)
+            except torch.cuda.OutOfMemoryError:
+                print(f"[{run_name}] BRAK PAMIĘCI GPU - zmniejsz training.finetune.per_device_batch_size w config.yaml. Idę dalej.")
+                failed.append(run_name)
+    if failed:
+        print("\nPrzebiegi bez wyniku (OOM):", ", ".join(failed))
+    build_report()
+
+
+if __name__ == "__main__":
+    main()

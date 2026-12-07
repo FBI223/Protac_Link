@@ -1,0 +1,468 @@
+"""
+Ablacja fine-tuningu: ile daje pretraining, tokeny sterujące i dropout tokenów. Uruchamiasz przyciskiem Run w PyCharm albo
+`python -m protac_link.analysis.ablation` (z korzenia projektu); ustawienia w sekcji USTAWIENIA poniżej. Korzysta z
+training/finetune.py (trening), training/generation.py (ocena), config.yaml, tokenizer_bpe i modeli z pretrained_models/.
+
+Warianty (słownik VARIANTS; aktywne wybierasz w ACTIVE):
+  pretrained        baza odniesienia: start z pretrenowanego modelu, wszystkie tokeny sterujące
+  scratch           ten sam model BEZ pretreningu (losowe wagi); własny LR i więcej epok, żeby porównanie było uczciwe
+  baseline_freq     BEZ uczenia: najczęstszy linker z train o zadanej długości i typie (punkt odniesienia; jedno ziarno)
+  no_e3 / no_tgt    wejście bez tokenu [E3_x] / bez [TGT_x];  no_e3_tgt = oba naraz -> ile daje warunkowanie ligazą i celem
+  no_len_type       bez [L_n] i [LINK_x]            -> ile daje kontrola długości i typu linkera
+  no_cond           bez żadnych tokenów sterujących -> model "czysty"
+  no_dropout        w train tokeny zawsze jawne (bez [L_AUTO], [LINK_AUTO], [E3_ANY], [TGT_ANY]) -> ile daje dropout tokenów
+  pretrained_25pct / scratch_25pct / ..._10pct   krzywa uczenia: ile danych fine-tuningu wystarcza z pretreningiem i bez
+
+Ważne: poprawność względem warunków (zgodność z [L_n] i [LINK_x]) liczymy ZAWSZE względem PIERWOTNEGO wejścia testu, także
+dla wariantów, w których modelowi tokenów nie podano. Dzięki temu widać, ile kontroli dają tokeny (bez nich zgodność jest
+przypadkowa).
+
+Reguła zatrzymania treningu (STOP_RULE): "val_loss" = early stopping i wybór epoki po najniższym val loss (jak w finetune.py);
+"fixed" = dokładnie MAX_EPOCHS epok, bez early stoppingu, bierzemy ostatni model. Wybór epoki po val loss może faworyzować
+wariant, który szybciej osiąga minimum val loss, choć niekoniecznie generuje lepsze linkery; "fixed" to sprawdza. RUN_TAG
+dopisuje etykietę do katalogu wyników (np. ablation_runs_target_v2), więc nowe przebiegi nie mieszają się ze starymi.
+
+Statystyki na końcu (ablation_runs[_<split>][_<RUN_TAG>]/summary.md i summary.csv): średnia i odchylenie z ziaren (SEEDS), różnica
+względem bazy z 95% przedziałem ufności i p-wartością (sparowany bootstrap po przykładach testowych), krzywa uczenia,
+automatyczne wnioski i lista ograniczeń. Przebiegi z gotowym wynikiem są pomijane (można przerwać i wznowić).
+
+Czego ten skrypt NIE sprawdza (wymaga ponownego pretreningu lub danych): warianty pretreningu (bez [LINK_x], mniej danych),
+tokenizer, rozmiar modelu. Inny split (linker/target) ustawiasz w config.yaml (finetune_split.strategy) i uruchamiasz
+prepare_finetune_data.py.
+"""
+import glob
+import json
+import os
+import re
+from collections import Counter
+
+import numpy as np
+import pandas as pd
+import torch
+from datasets import Dataset
+from transformers import set_seed
+
+from protac_link.analysis.stats import mean_sd, paired_bootstrap
+from protac_link.common.chem import canon, heavy_atoms
+from protac_link.common.config import abspath
+from protac_link.common.protac_format import linker_type
+from protac_link.training import finetune as ft
+from protac_link.training.generation import (assemble_ok, build_prompts, check_sample, generate, pair_key, parse_input,
+                                              random_subset, reference_sets)
+from protac_link.training.models import MODEL_CLASSES, get_model
+from protac_link.training.train_utils import (check_position_limits, free_memory, length_limits, load_tokenizer,
+                                              make_preprocess, md_table, tokenize_dataset)
+
+# ----------------------------------------------------------------------
+# Parametry uczenia z config.yaml (wspólne z finetune.py)
+# ----------------------------------------------------------------------
+SCRATCH_LR = ft.FT["scratch_learning_rate"]      # LR bez pretreningu (losowe wagi zwykle wymagają wyższego)
+MAX_EPOCHS = ft.EPOCHS                           # maks. epok; przy STOP_RULE = "fixed" dokładna liczba epok KAŻDEGO wariantu
+SCRATCH_MAX_EPOCHS = int(1.5 * MAX_EPOCHS)       # maks. epok bez pretreningu przy STOP_RULE = "val_loss" (early stopping i tak zatrzyma wcześniej)
+PATIENCE = ft.PATIENCE                           # epoki bez poprawy eval_loss, po których trening się kończy (tylko STOP_RULE = "val_loss")
+
+# ----------------------------------------------------------------------
+# USTAWIENIA
+# ----------------------------------------------------------------------
+MODE = "run"                       # "run" = licz brakujące przebiegi i zrób podsumowanie; "report" = tylko podsumowanie
+MODELS = ["bart"]                  # które modele z config.yaml (obecnie tylko BART)
+SEEDS = [0, 1, 2]                  # ziarna (więcej = pewniejsze wnioski; min. 2, żeby policzyć odchylenie)
+# Parametry uczenia (LR, epoki, patience) są w config.yaml (training.finetune); LR wariantów z pretreningiem to najlepszy z wyników finetune.py (best_ft_lr).
+STOP_RULE = "val_loss"             # "val_loss" = early stopping + epoka z najniższym val loss; "fixed" = MAX_EPOCHS epok, ostatni model
+RUN_TAG = ""                       # etykieta dopisywana do katalogu wyników, np. "v2" -> ablation_runs_target_v2 ("" = bez etykiety)
+BASELINE = "pretrained"
+
+VARIANTS = {
+    "pretrained":       dict(init="pretrained"),
+    "scratch":          dict(init="scratch"),
+    "baseline_freq":    dict(init="baseline"),
+    "no_e3":            dict(init="pretrained", strip=["e3"]),
+    "no_tgt":           dict(init="pretrained", strip=["tgt"]),
+    "no_e3_tgt":        dict(init="pretrained", strip=["e3", "tgt"]),
+    "no_len_type":      dict(init="pretrained", strip=["len", "type"]),
+    "no_cond":          dict(init="pretrained", strip=["len", "type", "e3", "tgt"]),
+    "no_dropout":       dict(init="pretrained", no_dropout=True),
+    "pretrained_25pct": dict(init="pretrained", frac=0.25),
+    "scratch_25pct":    dict(init="scratch", frac=0.25),
+    "pretrained_10pct": dict(init="pretrained", frac=0.10),
+    "scratch_10pct":    dict(init="scratch", frac=0.10),
+}
+ACTIVE = ["pretrained", "scratch", "baseline_freq", "no_e3", "no_tgt", "no_e3_tgt",
+          "no_len_type", "no_dropout", "pretrained_25pct", "scratch_25pct"]
+
+TEST_GEN_SAMPLES = None            # ile przykładów testu do oceny (None = wszystkie)
+SAMPLE_PROMPTS = 100               # ile zapytań do próbkowania wielu linkerów (0 = pomiń)
+SAMPLES_PER_PROMPT = 5             # linkerów na zapytanie
+BOOTSTRAP = 2000                   # liczba powtórzeń bootstrapu
+RECOMPUTE = False                  # True = policz od nowa także przebiegi z gotowym wynikiem
+SAVE_MODELS = False                # True = zapisz każdy model (zajmuje miejsce; zwykle niepotrzebne)
+
+# Katalog wyników: ablation_runs + sufiks splitu (dla splitu innego niż pair, np. _target) + etykieta przebiegu (np. _v2).
+# Ten sam wzór stosuje analysis/ablation_plots.py, więc ustaw tam taki sam RUN_TAG.
+OUT_DIR = abspath("ablation_runs") + ft.DATA.suffix + (f"_{RUN_TAG}" if RUN_TAG else "")
+RESULTS_DIR = os.path.join(OUT_DIR, "results")
+PER_EX_DIR = os.path.join(OUT_DIR, "per_example")
+
+FAMILY_RE = {"len": r"\[L_[A-Za-z0-9]+\]", "type": r"\[LINK_[A-Za-z]+\]",
+             "e3": r"\[E3_[A-Za-z0-9]+\]", "tgt": r"\[TGT_[A-Za-z_]+\]"}
+FLAG_KEYS = ("valid", "exact", "exact_any", "all_ok", "len_ok", "type_ok", "asm", "novel")
+
+
+# ----------------------------------------------------------------------
+# Dane wariantu
+# ----------------------------------------------------------------------
+def strip_families(inp, families):
+    for fam in families:
+        inp = re.sub(FAMILY_RE[fam], "", inp)
+    return " ".join(inp.split())
+
+
+def undo_dropout(inp, row):
+    """Podstaw jawne wartości w miejsce [L_AUTO], [LINK_AUTO], [E3_ANY], [TGT_ANY] (z kolumn zbioru)."""
+    for tok, col, fmt in (("[L_AUTO]", "linker_len", "[L_{}]"), ("[LINK_AUTO]", "linker_type", "[LINK_{}]"),
+                          ("[E3_ANY]", "e3_class", "[E3_{}]"), ("[TGT_ANY]", "warhead_type", "[TGT_{}]")):
+        val = row[col]
+        if tok in inp and isinstance(val, (str, int, np.integer)) and str(val) not in ("AUTO", "ANY", "nan"):
+            inp = inp.replace(tok, fmt.format(val))
+    return inp
+
+
+def variant_data(vcfg, seed):
+    """Zwraca (train_rows, val_rows, test_rows_prompt, test_rows_check) jako listy (input, target)."""
+    tr, va, te = (pd.read_csv(p) for p in (ft.DATA.train, ft.DATA.val, ft.DATA.test))
+    fams = vcfg.get("strip", [])
+    if vcfg.get("no_dropout"):
+        missing = [c for c in ("linker_len", "linker_type", "e3_class", "warhead_type") if c not in tr.columns]
+        if missing:
+            raise SystemExit(f"Wariant no_dropout potrzebuje kolumn {missing} w {ft.DATA.train} (z prepare_finetune_data.py).")
+        tr["input"] = [undo_dropout(r["input"], r) for _, r in tr.iterrows()]
+    if vcfg.get("frac", 1.0) < 1.0:
+        tr = tr.sample(frac=vcfg["frac"], random_state=seed)
+
+    def rows(df):
+        return list(zip([strip_families(i, fams) for i in df["input"]], df["target"]))
+
+    return rows(tr), rows(va), rows(te), list(zip(te["input"], te["target"]))
+
+
+def tokenize(rows, process_fn, name):
+    ds = Dataset.from_dict({"input": [r[0] for r in rows], "target": [r[1] for r in rows]})
+    return tokenize_dataset(ds, process_fn, ft.NUM_PROC, name)
+
+
+# ----------------------------------------------------------------------
+# Flagi dla każdego przykładu testowego (podstawa testów istotności)
+# ----------------------------------------------------------------------
+def new_flags(n):
+    flags = {k: np.full(n, np.nan) for k in FLAG_KEYS}
+    for k in ("valid", "exact", "exact_any", "all_ok", "asm"):
+        flags[k][:] = 0         # zapytanie bez wyniku (pominięte, niepoprawne) liczy się jako porażka
+    return flags
+
+
+def set_flags(flags, i, check, target, any_refs=()):
+    """any_refs: kanoniczne linkery znane dla tej samej pary warhead+E3 (exact_any = trafienie w którykolwiek)."""
+    flags["valid"][i] = check["valid"]
+    flags["exact"][i] = float(check["canon"] is not None and check["canon"] == canon(target))
+    flags["exact_any"][i] = float(check["canon"] is not None and check["canon"] in any_refs)
+    flags["all_ok"][i] = check["all_ok"]
+    flags["asm"][i] = check["asm"]
+    flags["len_ok"][i] = np.nan if check["len_ok"] is None else float(check["len_ok"])
+    flags["type_ok"][i] = np.nan if check["type_ok"] is None else float(check["type_ok"])
+    flags["novel"][i] = float(check["novel"]) if check["valid"] else np.nan
+
+
+def summarize(flags):
+    return {f"test_{k}": 100.0 * float(np.nanmean(v)) if np.isfinite(v).any() else float("nan") for k, v in flags.items()}
+
+
+def evaluate(model, tokenizer, prompt_rows, check_rows, add_eos, max_in, train_linkers):
+    """Ocena na teście: generacja zachłanna (flagi na przykład) + próbkowanie wielu linkerów na zapytanie."""
+    n_total = len(prompt_rows)
+    prompts, keep = build_prompts(tokenizer, prompt_rows, add_eos, max_in)
+    preds = [p[0] for p in generate(model, tokenizer, prompts, **ft.GEN_KW)]
+    flags = new_flags(n_total)
+    pair_refs, ceiling = reference_sets(check_rows)       # znane linkery dla każdej pary warhead+E3 (do exact_any i sufitu exact)
+    for i, p in zip(keep, preds):
+        inp, tgt = check_rows[i]
+        set_flags(flags, i, check_sample(inp, p, train_linkers), tgt, pair_refs.get(pair_key(inp), ()))
+    out = {**summarize(flags), "test_n": n_total, "test_dropped": n_total - len(keep), "test_exact_ceiling": 100.0 * ceiling}
+
+    if SAMPLE_PROMPTS > 0:
+        # LOSOWA, stała dla wszystkich wariantów i ziaren próbka zapytań (wybierana po indeksie w teście, więc wariant z krótszymi
+        # promptami, który nic nie odrzuca, dostaje te same przykłady); `[:m]` brałoby początek pliku, czyli jedną bazę
+        chosen = set(random_subset(n_total, SAMPLE_PROMPTS, 0))
+        pos = [j for j, i in enumerate(keep) if i in chosen]
+        samples = generate(model, tokenizer, [prompts[j] for j in pos], num_return=SAMPLES_PER_PROMPT, sample=True, **ft.GEN_KW)
+        tot = ok = v = nov = 0
+        distinct = []
+        for i, plist in zip([keep[j] for j in pos], samples):
+            cs = [check_sample(check_rows[i][0], p, train_linkers) for p in plist]
+            vc = [c for c in cs if c["valid"]]
+            tot += len(cs)
+            v += len(vc)
+            nov += sum(c["novel"] for c in vc)
+            ok += sum(c["all_ok"] for c in cs)
+            distinct.append(len({c["canon"] for c in cs if c["all_ok"]}))
+        out["test_sample_all_ok"] = 100.0 * ok / max(tot, 1)
+        out["test_sample_novel"] = 100.0 * nov / max(v, 1)
+        out["test_sample_distinct_ok"] = float(np.mean(distinct)) if distinct else 0.0
+    return out, flags
+
+
+def best_ft_lr(model_type):
+    """LR fine-tuningu dla wariantów z pretreningiem: najlepszy (najniższy val_eval_loss) z wyników finetune.py."""
+    rows = [json.load(open(f)) for f in glob.glob(os.path.join(ft.RESULTS_DIR, "*.json"))]
+    rows = [r for r in rows if r.get("model") == model_type and "val_eval_loss" in r]
+    if not rows:
+        raise SystemExit(f"Brak wyników fine-tuningu dla {model_type} w {ft.RESULTS_DIR}. Uruchom najpierw finetune.py "
+                         f"(LR do sprawdzenia to training.finetune.learning_rates w config.yaml).")
+    best = min(rows, key=lambda r: r["val_eval_loss"])      # wybór po walidacji, nie po teście
+    print(f"[{model_type}] LR fine-tuningu z wyników finetune.py: {best['lr']} (najniższy val_eval_loss {best['val_eval_loss']:.3f}, run {best['run']})")
+    return float(best["lr"])
+
+
+# ----------------------------------------------------------------------
+# Punkt odniesienia bez uczenia
+# ----------------------------------------------------------------------
+def run_baseline(model_type, variant, run_name, train_linkers):
+    """Dla każdego przykładu testu zwraca najczęstszy linker z train o zadanej długości i typie (bez modelu, bez uczenia).
+
+    Kandydaci są po kolei sprawdzani pod kątem możliwości podstawienia między warhead i E3 (do 50 najczęstszych), więc
+    to mocny, uczciwy punkt odniesienia dla all_ok. Jeśli model nie bije go wyraźnie, uczy się tylko częstości linkerów.
+    """
+    tr, te = pd.read_csv(ft.DATA.train), pd.read_csv(ft.DATA.test)
+    if TEST_GEN_SAMPLES:                                  # losowa (ta sama dla każdego przebiegu) próbka, nie pierwsze N wierszy
+        te = te.iloc[random_subset(len(te), TEST_GEN_SAMPLES)]
+    freq = Counter(c for c in map(canon, tr["target"]) if c is not None)
+    cands = [(c, heavy_atoms(c), linker_type(c)) for c, _ in freq.most_common()]
+    flags = new_flags(len(te))
+    pair_refs, ceiling = reference_sets(list(zip(te["input"], te["target"])))
+    for i, (inp, tgt) in enumerate(zip(te["input"], te["target"])):
+        length, ltype, warhead, e3 = parse_input(inp)
+        pool = [c for c, n, t in cands if (length is None or n == length) and (ltype is None or t == ltype)]
+        if not pool:
+            continue
+        pick = next((c for c in pool[:50] if warhead and e3 and assemble_ok(warhead, e3, c)), pool[0])
+        set_flags(flags, i, check_sample(inp, pick, train_linkers), tgt, pair_refs.get(pair_key(inp), ()))
+    result = {"run": run_name, "model": model_type, "variant": variant, "seed": 0, "n_test": len(te), **summarize(flags),
+              "test_exact_ceiling": 100.0 * ceiling}
+    np.savez_compressed(os.path.join(PER_EX_DIR, f"{run_name}.npz"), **flags)
+    with open(os.path.join(RESULTS_DIR, f"{run_name}.json"), "w") as f:
+        json.dump(result, f, indent=2)
+    print(json.dumps(result, indent=2))
+
+
+# ----------------------------------------------------------------------
+# Jeden przebieg
+# ----------------------------------------------------------------------
+def run_one(run_cfg, variant, vcfg, seed, run_name, train_linkers):
+    model_type, tok_type = run_cfg["type"], run_cfg["tokenizer"]
+    if vcfg["init"] == "baseline":
+        run_baseline(model_type, variant, run_name, train_linkers)
+        return
+    set_seed(seed)
+    scratch = vcfg["init"] == "scratch"
+    max_in, max_tgt = length_limits(ft.PT, run_cfg)
+
+    tokenizer = load_tokenizer(tok_type)
+    add_eos, process_fn = make_preprocess(tokenizer, max_in, max_tgt)
+    train_rows, val_rows, test_rows, test_check = variant_data(vcfg, seed)
+    train_ds = tokenize(train_rows, process_fn, f"train {run_name}")
+    val_ds = tokenize(val_rows, process_fn, f"val {run_name}")
+
+    if scratch:
+        model = get_model(model_type, len(tokenizer), tokenizer.pad_token_id, tokenizer.bos_token_id, tokenizer.eos_token_id)
+    else:
+        model = MODEL_CLASSES[model_type].from_pretrained(os.path.join(ft.PRETRAINED_DIR, f"{model_type}_{tok_type}_pretrained"))
+    check_position_limits(model, model_type, max_in, max_tgt)
+
+    lr = SCRATCH_LR if scratch else best_ft_lr(model_type)
+    trainer = None
+    try:
+        # "fixed": wszystkie warianty dostają tę samą liczbę epok (MAX_EPOCHS); "val_loss": scratch może trwać dłużej
+        max_epochs = MAX_EPOCHS if (STOP_RULE == "fixed" or not scratch) else SCRATCH_MAX_EPOCHS
+        trainer, info = ft.fit(model, tokenizer, train_ds, val_ds, lr=lr, run_name=run_name, seed=seed, patience=PATIENCE,
+                               max_epochs=max_epochs, stop_rule=STOP_RULE,
+                               ckpt_dir=os.path.join(OUT_DIR, "tmp", run_name), data_seed=seed)
+        if TEST_GEN_SAMPLES:
+            keep = random_subset(len(test_rows), TEST_GEN_SAMPLES)   # losowa próbka (stałe ziarno), nie pierwsze N wierszy
+            test_rows, test_check = [test_rows[j] for j in keep], [test_check[j] for j in keep]
+        metrics, flags = evaluate(model, tokenizer, test_rows, test_check, add_eos, max_in, train_linkers)
+        result = {"run": run_name, "model": model_type, "variant": variant, "seed": seed, "lr": lr,
+                  "n_train": len(train_ds), "run_tag": RUN_TAG, **info, **metrics}
+        np.savez_compressed(os.path.join(PER_EX_DIR, f"{run_name}.npz"), **flags)
+        if SAVE_MODELS:
+            trainer.save_model(os.path.join(OUT_DIR, "models", run_name))
+        with open(os.path.join(RESULTS_DIR, f"{run_name}.json"), "w") as f:
+            json.dump(result, f, indent=2)
+        print(json.dumps(result, indent=2))
+    finally:
+        del trainer, model
+        free_memory()
+
+
+# ----------------------------------------------------------------------
+# Podsumowanie
+# ----------------------------------------------------------------------
+LIMITATIONS = [
+    "- **Wiele porównań bez korekty.** Każdy wariant jest testowany osobno względem bazy; przy wielu wariantach "
+    "część wyników p<0,05 pojawi się przypadkiem. Przy wnioskach stosuj korektę (Holm lub Bonferroni: próg 0,05/liczba "
+    "porównań) albo traktuj wyniki z p w pobliżu 0,05 jako wskazówki.",
+    "- **Mało ziaren.** Przy 3 ziarnach odchylenie jest niepewne; przy decyzji o publikacji użyj 5 i więcej. "
+    "Bootstrap uwzględnia zmienność przykładów testowych, nie zmienność inicjalizacji; patrz też odchylenie z ziaren.",
+    "- **Przeciek w splicie `pair`.** Linkery i cele z testu występują w train (93-94% / 99%), więc exact i all_ok są "
+    "zawyżone, a różnice między wariantami mogą być niedoszacowane. Powtórz ablację na splicie `linker` i `target` "
+    "(zmień `finetune_split.strategy`, uruchom `prepare_finetune_data.py`, `RECOMPUTE = True`).",
+    "- **Jeden LR na wariant.** Scratch ma osobny LR i więcej epok, ale nie jest strojony; jeśli scratch jest bliski "
+    "pretrained, sprawdź jeszcze 1e-4 i 6e-4 dla scratch, zanim uznasz, że pretraining nic nie daje.",
+    "- **Metryki chemiczne są zastępcze.** Nie ma oceny właściwości (np. logP, SAscore, dopasowanie do kieszeni, "
+    "docking). Dodaj je, jeśli ocena ma mieć znaczenie biologiczne.",
+    "- **Jeden pretraining.** Wszystkie warianty startują z tego samego pretrenowanego modelu, a ziarna zmieniają tylko "
+    "fine-tuning. Warianty pretreningu (bez [LINK_x], mniej danych), tokenizer i rozmiar modelu wymagają osobnego "
+    "pretreningu i nie są tu sprawdzane.",
+    "- **Wybór epoki po val loss może zaniżać bazę.** Przy `STOP_RULE = \"val_loss\"` każdy przebieg zatrzymuje się w epoce "
+    "o najniższym val loss, a ta nie musi być epoką o najlepszych linkerach (val loss mierzy prawdopodobieństwo tokenów, a "
+    "nie poprawność chemiczną). Warianty z mniejszą liczbą tokenów sterujących osiągają minimum val loss w innym momencie niż "
+    "baza, więc porównanie może być obciążone. Sprawdź to przebiegiem z `STOP_RULE = \"fixed\"` (stała liczba epok dla wszystkich) "
+    "i `RUN_TAG`, który nie miesza wyników ze starymi.",
+    "- **Test nie służy do wyboru.** Wybór epoki (tylko `val_loss`) opiera się na walidacji; test jest użyty wyłącznie do raportu.",
+]
+REPORT_METRICS = [("val_eval_loss", "val loss", 3), ("test_valid", "valid %", 1), ("test_exact", "exact %", 1),
+                  ("test_exact_any", "exact_any %", 1), ("test_len_ok", "len_ok %", 1), ("test_type_ok", "type_ok %", 1), ("test_all_ok", "all_ok %", 1),
+                  ("test_novel", "novel %", 1), ("test_sample_all_ok", "sample_all_ok %", 1),
+                  ("test_sample_distinct_ok", "distinct_ok", 2), ("epochs_run", "epoki", 1)]
+
+
+def per_example(d, variant, key):
+    """Flagi danego wariantu uśrednione po ziarnach (jeden wektor na przykład testowy)."""
+    arrs = [np.load(os.path.join(PER_EX_DIR, f"{r}.npz"))[key] for r in d[d["variant"] == variant]["run"]]
+    return np.nanmean(np.vstack(arrs), axis=0) if arrs else None
+
+
+def report_model(model, d):
+    """Tekst raportu dla jednego modelu + wnioski + wiersze do summary.csv."""
+    variants = [v for v in VARIANTS if v in set(d["variant"])]
+    rows, summary = [], []
+    for v in variants:
+        g = d[d["variant"] == v]
+        rows.append([v, len(g)] + [mean_sd(g[m].tolist(), dg) if m in g else "-" for m, _, dg in REPORT_METRICS])
+        summary.append({"model": model, "variant": v, "n_seeds": len(g),
+                        **{m: float(g[m].mean()) for m, _, _ in REPORT_METRICS if m in g}})
+    text = [f"## Model: {model}", "", md_table(["wariant", "ziarna"] + [n for _, n, _ in REPORT_METRICS], rows), ""]
+    conclusions = []
+
+    if BASELINE in variants:   # różnice względem bazy: sparowany bootstrap po przykładach testowych
+        diff_rows = []
+        for v in (x for x in variants if x != BASELINE):
+            # baseline_freq wybiera linker o zadanej długości i typie, więc spełnia len_ok i type_ok z konstrukcji;
+            # all_ok nie jest dla niego informatywne, dlatego wniosek o nim opieramy na exact
+            verdict_key = "exact" if v == "baseline_freq" else "all_ok"
+            cells = [v]
+            for key in ("all_ok", "exact", "valid"):
+                a, b = per_example(d, v, key), per_example(d, BASELINE, key)
+                if v == "baseline_freq" and key == "all_ok":      # spełnione z konstrukcji: różnica nic nie mówi
+                    cells.append("n/d (z konstrukcji)")
+                    continue
+                if a is None or b is None:
+                    cells.append("-")
+                    continue
+                mean, lo, hi, p = paired_bootstrap(a, b, BOOTSTRAP)
+                cells.append(f"{mean:+.1f} [{lo:+.1f}; {hi:+.1f}] " + (f"p<{1 / BOOTSTRAP:.4f}" if p < 1 / BOOTSTRAP else f"p={p:.3f}"))
+                if key == verdict_key:
+                    verdict = ("istotnie " + ("LEPSZY" if mean > 0 else "GORSZY") + " od bazy") if np.isfinite(p) and p < 0.05 \
+                        else "nie różni się istotnie od bazy"
+                    conclusions.append(f"- {model}: wariant **{v}** {verdict} pod względem {verdict_key} "
+                                       f"({mean:+.1f} pp, 95% CI [{lo:+.1f}; {hi:+.1f}], p={p:.3f}).")
+            diff_rows.append(cells)
+        text += [f"### Różnice względem `{BASELINE}` (punkty procentowe, 95% CI, sparowany bootstrap)", "",
+                 md_table(["wariant", "all_ok", "exact", "valid"], diff_rows), "",
+                 "> Przedziały ufności (bootstrap po przykładach testowych) uwzględniają tylko zmienność przykładów testu, "
+                 "**nie** zmienność ziaren (inicjalizacji i kolejności danych). Przy kilku ziarnach oceniaj różnicę razem z "
+                 "odchyleniem standardowym z tabeli powyżej.",
+                 ">",
+                 "> `baseline_freq` (bez uczenia) wybiera najczęstszy linker z train o zadanej długości i typie, więc spełnia "
+                 "`len_ok` i `type_ok` z konstrukcji; dlatego jest oceniany po `exact`, a nie po `all_ok`.", ""]
+
+    curve = []   # krzywa uczenia
+    for init in ("pretrained", "scratch"):
+        for tag, frac in (("10pct", 0.10), ("25pct", 0.25), ("", 1.0)):
+            g = d[d["variant"] == (init if not tag else f"{init}_{tag}")]
+            if len(g):
+                curve.append([init, f"{int(frac * 100)}%", int(g["n_train"].iloc[0]), mean_sd(g["test_all_ok"].tolist()),
+                              mean_sd(g["test_exact"].tolist()), mean_sd(g["val_eval_loss"].tolist(), 3)])
+    if len({r[1] for r in curve}) > 1:
+        text += ["### Krzywa uczenia: ile danych fine-tuningu potrzeba", "",
+                 md_table(["start", "dane", "n train", "all_ok %", "exact %", "val loss"], curve), ""]
+    return text, conclusions, summary
+
+
+def build_report():
+    files = sorted(glob.glob(os.path.join(RESULTS_DIR, "*.json")))
+    if not files:
+        print("Brak wyników do podsumowania.")
+        return
+    df = pd.DataFrame([json.load(open(f)) for f in files])
+    os.makedirs(OUT_DIR, exist_ok=True)
+    df.to_csv(os.path.join(OUT_DIR, "all_runs.csv"), index=False)
+
+    rules = sorted(df["stop_rule"].dropna().unique().tolist()) if "stop_rule" in df else ["val_loss"]   # starsze wyniki: brak kolumny
+    rule_txt = {"val_loss": "early stopping, epoka z najniższym val loss", "fixed": f"stała liczba epok ({MAX_EPOCHS}), ostatni model"}
+    text = ["# Ablacja fine-tuningu - podsumowanie", "",
+            f"Przebiegów: {len(df)}; ziarna: {sorted(df['seed'].unique().tolist())}. Wartości: średnia ± odchylenie "
+            f"standardowe z ziaren. Zgodność z warunkami ([L_n], [LINK_x]) liczona względem PIERWOTNEGO wejścia testu.",
+            f"Reguła zatrzymania: {', '.join(rule_txt.get(r, r) for r in rules)}"
+            + (f"; etykieta przebiegu: `{RUN_TAG}`." if RUN_TAG else "."), ""]
+    conclusions, summary = [], []
+    for model in sorted(df["model"].unique()):
+        t, c, s = report_model(model, df[df["model"] == model])
+        text += t
+        conclusions += c
+        summary += s
+    pd.DataFrame(summary).to_csv(os.path.join(OUT_DIR, "summary.csv"), index=False)
+    text += ["## Wnioski (automatyczne, sprawdź je z tabelami)", ""] + conclusions + ["", "## Ograniczenia i jak je poprawić", ""] + LIMITATIONS
+    out = "\n".join(text)
+    with open(os.path.join(OUT_DIR, "summary.md"), "w", encoding="utf-8") as f:
+        f.write(out)
+    print(out)
+    print(f"\nZapisano: {OUT_DIR}/summary.md, summary.csv, all_runs.csv")
+
+
+# ----------------------------------------------------------------------
+def main():
+    os.makedirs(RESULTS_DIR, exist_ok=True)
+    os.makedirs(PER_EX_DIR, exist_ok=True)
+    if MODE == "report":
+        build_report()
+        return
+    ft.check_split_matches_config()
+    unknown = [v for v in ACTIVE if v not in VARIANTS]
+    if unknown:
+        raise SystemExit(f"Nieznane warianty w ACTIVE: {unknown}. Dostępne: {list(VARIANTS)}")
+    cfg_models = {m["type"]: m for m in ft.TRAIN_CFG["models"]}
+    # wariant bez uczenia jest deterministyczny: jedno ziarno wystarcza
+    todo = [(m, v, s) for m in MODELS for v in ACTIVE for s in (SEEDS[:1] if VARIANTS[v]["init"] == "baseline" else SEEDS)]
+    todo = [t for t in todo if RECOMPUTE or not os.path.exists(os.path.join(RESULTS_DIR, f"{t[0]}_{t[1]}_s{t[2]}.json"))]
+    print(f"Do policzenia: {len(todo)} przebiegów (modele {MODELS} x warianty {ACTIVE} x ziarna {SEEDS})")
+
+    train_linkers = {canon(t) for t in pd.read_csv(ft.DATA.train)["target"]} - {None}
+    for model_type, variant, seed in todo:
+        run_name = f"{model_type}_{variant}_s{seed}"
+        if model_type not in cfg_models:
+            print(f"[{run_name}] model {model_type} nie występuje w training.models - pomijam")
+            continue
+        vcfg = VARIANTS[variant]
+        pre_dir = os.path.join(ft.PRETRAINED_DIR, f"{model_type}_{cfg_models[model_type]['tokenizer']}_pretrained")
+        if vcfg["init"] == "pretrained" and not os.path.isdir(pre_dir):
+            print(f"[{run_name}] brak pretrenowanego modelu - pomijam")
+            continue
+        print(f"\n{'=' * 60}\nAblacja: {run_name}\n{'=' * 60}")
+        try:
+            run_one(cfg_models[model_type], variant, vcfg, seed, run_name, train_linkers)
+        except torch.cuda.OutOfMemoryError:
+            print(f"[{run_name}] BRAK PAMIĘCI GPU - zmniejsz training.finetune.per_device_batch_size w config.yaml. Idę dalej.")
+    build_report()
+
+
+if __name__ == "__main__":
+    main()

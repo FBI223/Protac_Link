@@ -1,0 +1,10 @@
+Krok 1: Przygotowanie danych domenowych (Fine-tuning)
+Wykorzystaj dokładnie tę samą logikę cięcia na swoim zbiorze PROTAC-8K oraz TPDDB (baza zawierająca ponad 21 tysięcy struktur z patentów). Utworzysz w ten sposób plik finetuning_dataset.csv, na którym model nauczy się specyfiki degraderów po zakończeniu nauki ogólnej chemii.
+Krok 2: Tokenizacja ciągów SMILES
+Modele Transformer nie czytają tekstu, lecz tokeny. Musisz wytrenować tokenizator na utworzonym pliku pretraining_dataset.csv. Najlepiej użyć biblioteki transformers (HuggingFace) i stworzyć tokenizator znakowy (Character-level) lub algorytm BPE (Byte-Pair Encoding). Upewnij się, że dodasz do słownika niestandardowe tokeny specjalne: [L_3], [L_4], ..., [L_25] (kody długości) oraz <SEP> (separator głowicy i E3).
+Krok 3: Wybór architektury Encoder-Decoder
+Nie musisz pisać Transformera od zera. W ekosystemie HuggingFace najłatwiej wykorzystać gotowe ramy dla modeli sekwencja-do-sekwencji (seq2seq). Znakomicie sprawdzą się lekkie warianty architektury BART lub T5, inicjowane z losowymi wagami. Ty w praktyce "tłumaczysz" ucięte reszty na sekwencję łącznika.
+Krok 4: Skrypt treningowy (Pre-training)
+Wykorzystaj Trainer API z HuggingFace lub czystą pętlę w PyTorch. Wejściem (input) będzie ztokenizowany ciąg [L_10] Głowica <SEP> E3, a wyjściem (target) ztokenizowany ciąg Łącznik. Funkcją optymalizowaną będzie standardowa dla modeli językowych entropia krzyżowa (CrossEntropyLoss).
+Krok 5: Transfer Learning (Fine-tuning)
+Gdy strata (loss) na zbiorze ChEMBL ustabilizuje się na niskim poziomie (model nauczy się poprawnej walencyjności i domykania pierścieni), podmieniasz plik treningowy na finetuning_dataset.csv. Zmniejszasz tempo uczenia (learning rate) i pozwalasz modelowi przyswoić architekturę elastycznych mostów alkilowych i PEG-owych, po czym walidujesz jakość wygenerowanych struktur na zbiorze TACK.

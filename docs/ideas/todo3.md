@@ -1,0 +1,9 @@
+Wektoryzacja ograniczeń przestrzennych (3D-to-1D Tokenization)
+W swoim modelu PROTAC_CDK_LINKER_FINDER możesz zachować szybkość jednowymiarowego Transformera, jednocześnie wymuszając rygory przestrzenne charakterystyczne dla modeli operujących na grafach. Wykorzystaj skrypty w RDKit, aby dla kompleksów krystalograficznych obliczyć euklidesową odległość i kąt między głowicą a ligandem E3, a następnie przekaż je jako skwantyzowane tokeny kontrolne na wejściu (np. [DIST_12.5] [ANG_140] [L_8] Głowica <SEP> Ligand_CRBN). Takie połączenie jednowymiarowej sekwencji z fizyką 3D można sprawnie trenować na instancjach z A100 bez potężnego narzutu obliczeniowego sieci grafowych.
+
+Wielokryterialne Reinforcement Learning (MPO) dla profilu ADMET
+PROTAC-i rutynowo łamią reguły Lipinskiego, co stanowi główną barierę w ich rozwoju klinicznym. Wprowadź pętlę uczenia ze wzmocnieniem zaimplementowaną w PyTorch, w której nagradzasz dekoder nie tylko za poprawny chemicznie łącznik, ale za wysoką przewidywaną przenikalność komórkową (np. na podstawie modelu dla komórek Caco-2) oraz optymalną elastyczność mierzoną stosunkiem wiązań rotowalnych do całkowitej liczby wiązań. Skierowanie modelu bezpośrednio na optymalizację parametrów bRo5 (beyond Rule of 5) celuje w jeden z najważniejszych problemów farmakokinetycznych degraderów
+
+Warunkowanie na mikrośrodowisko białka za pomocą modeli językowych
+Zamiast operować wyłącznie na chemicznej reprezentacji SMILES ligazy VHL czy CRBN, użyj modelu językowego białek (np. ESM-2 lub ESM-S), aby wyekstrahować wektory osadzeń (embeddings) sekwencji aminokwasowych docelowej kieszeni wiążącej i podać je na wejście enkodera. Fuzja tych informacji sprawi, że architektura stanie się świadoma kontekstu biologicznego docelowego białka, co idealnie wpisuje się w nowoczesne, rygorystyczne projekty na styku bioinformatyki i głębokiego uczenia realizowane na UJ.
+
