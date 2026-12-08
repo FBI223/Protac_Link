@@ -58,6 +58,7 @@ TEST_GEN_SAMPLES = None        # ile przykładów testu do oceny generacji (None
 TOPK_BEAMS = 5                 # beam search: top-k odtworzenia (tylko na teście; 1 = pomiń)
 HONEST_EVAL = True             # uczciwa ocena na teście: AUTO (bez podpowiedzi, wynik główny), PRED, baseline'y, exact na nowych linkerach
 PRED_HINTS = True              # tryb PRED: podpowiedzi przewidziane z warheadu i E3 (las losowy uczony na train)
+AUTO_BEAMS = 10                # propozycji beam search w trybie AUTO: top-3/5/10, wiarygodność i różnorodność propozycji (1 = pomiń; wolniejsze przy większej wartości)
 SAMPLE_PROMPTS = 200           # ile zapytań z testu do próbkowania wielu linkerów (0 = pomiń)
 SAMPLES_PER_PROMPT = 10        # ile linkerów próbkować na jedno zapytanie
 GEN_KW = dict(batch_size=128, max_new=64, temperature=1.0, top_p=0.95)   # max_new: linker <= 30 atomów, p99 targetu to 8 tokenów
@@ -172,9 +173,28 @@ def build_report():
                  "*_exact_novel*: to samo tylko na przykładach, których linkera nie ma w train (czyli prawdziwa generacja, a nie wybór z biblioteki). "
                  "*pred_*: tokeny [L_n] [LINK_x] [SPAN_n] przewidziane klasyfikatorem uczonym na train.", "",
                  df_to_md(df[[c for c in main_cols if c in df.columns]]), ""]
-        base = [f"nn: top-1 {best['test_baseline_nn_exact']:.1f}%, top-5 {best['test_baseline_nn_top5']:.1f}%",
-                f"najczęstszy linker: top-1 {best['test_baseline_freq_exact']:.1f}%, top-5 {best['test_baseline_freq_top5']:.1f}%"]
+        def tops(prefix):    # "top-1 x%, top-3 y% ..." dla kolumn, które istnieją w wynikach
+            parts = [(f"top-1 {best[f'test_{prefix}_exact']:.1f}%" if f"test_{prefix}_exact" in best else None)]
+            parts += [f"top-{k} {best[f'test_{prefix}_top{k}']:.1f}%" for k in (3, 5, 10) if f"test_{prefix}_top{k}" in best]
+            return ", ".join(p for p in parts if p)
+        base = [f"nn: {tops('baseline_nn')}", f"najczęstszy linker: {tops('baseline_freq')}"]
         text += ["Punkty odniesienia bez uczenia i bez podpowiedzi (te same przykłady testu; model musi je pobić): " + " | ".join(base), ""]
+        topk_cols = ["run", "test_auto_exact", "test_auto_top3", "test_auto_top5", "test_auto_top10", "test_auto_top3_any", "test_auto_top5_any",
+                     "test_auto_top10_any", "test_baseline_nn_top5", "test_baseline_nn_top10"]
+        plaus_cols = ["run", "test_auto_plausible", "test_auto_beam_plausible", "test_auto_beam_distinct", "test_auto_len_tv",
+                      "test_ref_len_tv", "test_auto_type_tv", "test_ref_type_tv", "test_auto_novel"]
+        if "test_auto_top5_any" in df.columns:
+            text += ["### 1a. Top-k (beam search, bez podpowiedzi)", "",
+                     "*top-k*: złoty linker jest wśród k propozycji. *top-k_any*: któraś z k propozycji to KTÓRYKOLWIEK znany linker dla tej pary warhead+E3 "
+                     "(ten sam warhead i E3 mają w danych często kilka linkerów, więc samo `top-k` jest surowe). Ostatnie dwie kolumny to baseline `nn`.", "",
+                     df_to_md(df[[c for c in topk_cols if c in df.columns]]), "",
+                     "### 1b. Czy wygenerowany linker jest sensowny i ma rozkład jak w bazie (bez podpowiedzi)", "",
+                     "*plausible*: poprawny SMILES z dwoma `*`, składalny między warhead i E3, długość i SA w zakresie linkerów z train (percentyle 1-99 / <= 99). "
+                     "*beam_plausible*: średni % sensownych propozycji beam search; *beam_distinct*: średnio ile RÓŻNYCH sensownych propozycji na zapytanie. "
+                     "*len_tv* i *type_tv*: odległość rozkładu długości / typu wygenerowanych linkerów od rozkładu linkerów testu (% total variation, 0 = identyczne); "
+                     "*ref_len_tv* i *ref_type_tv* to odniesienie: tyle różni się rozkład linkerów train od linkerów testu, więc niżej niż to nie trzeba schodzić. "
+                     "To filtr na oczywiste śmieci, a nie dowód działania biologicznego.", "",
+                     df_to_md(df[[c for c in plaus_cols if c in df.columns]]), ""]
         if "test_pred_len_within1" in df.columns:
             text += [f"Klasyfikator podpowiedzi (test): długość ±1 {best['test_pred_len_within1']:.0f}%, typ {best['test_pred_type_acc']:.0f}%, "
                      f"rozpiętość ±1 {best['test_pred_span_within1']:.0f}%.", ""]
@@ -243,7 +263,7 @@ def run_finetune(run, lr, run_name, raw, rows, train_linkers, cache, honest=None
                                  n_sample_prompts=SAMPLE_PROMPTS, samples_per_prompt=SAMPLES_PER_PROMPT, **GEN_KW)
         result.update({f"test_{k}": v for k, v in gm.items()})   # to jest tryb ORACLE (podpowiedzi ze złotego linkera): górna granica
         if honest is not None:                                   # tryb AUTO (wynik główny), PRED i baseline'y bez podpowiedzi
-            hm = evaluate_honest(model, tokenizer, test_rows, add_eos, max_in, train_linkers, honest, topk=max(TOPK_BEAMS, 2), **GEN_KW)
+            hm = evaluate_honest(model, tokenizer, test_rows, add_eos, max_in, train_linkers, honest, beams=AUTO_BEAMS, **GEN_KW)
             result.update({f"test_{k}": v for k, v in hm.items()})
             result.update({f"leak_{k}": v for k, v in honest.leakage.items()})
 

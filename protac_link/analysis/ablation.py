@@ -62,7 +62,7 @@ from protac_link.common.protac_format import SPAN_MAX, linker_span, linker_type
 from protac_link.training import finetune as ft
 from protac_link.training.generation import (assemble_ok, build_prompts, check_sample, generate, pair_key, parse_input,
                                               parse_span, quality_means, random_subset, reference_sets)
-from protac_link.training.honest_generation import neutralize, novel_target_mask   # wspólne z finetune.py
+from protac_link.training.honest_generation import Plausibility, candidate_metrics, neutralize, novel_target_mask   # wspólne z finetune.py
 from protac_link.training.models import MODEL_CLASSES, get_model
 from protac_link.training.train_utils import (build_train_dataset, check_position_limits, free_memory, length_limits,
                                               load_tokenizer, make_preprocess, md_table, tokenize_dataset)
@@ -209,7 +209,7 @@ def summarize(flags):
     return {f"test_{k}": 100.0 * float(np.nanmean(v)) if np.isfinite(v).any() else float("nan") for k, v in flags.items()}
 
 
-def evaluate(model, tokenizer, prompt_rows, check_rows, add_eos, max_in, train_linkers, auto_rows=None, pred_rows=None):
+def evaluate(model, tokenizer, prompt_rows, check_rows, add_eos, max_in, train_linkers, auto_rows=None, pred_rows=None, plaus=None):
     """Ocena na teście: generacja zachłanna (flagi na przykład) + próbkowanie wielu linkerów na zapytanie.
     auto_rows: te same przykłady z neutralnymi tokenami (neutralize) - ocena BEZ wskazówek (test_auto_*); pomijana, gdy None.
     pred_rows: te same przykłady z podpowiedziami PRZEWIDZIANYMI z warheadu i E3 (test_pred_*); pomijana, gdy None."""
@@ -250,12 +250,16 @@ def evaluate(model, tokenizer, prompt_rows, check_rows, add_eos, max_in, train_l
             flags["auto_exact"][i] = float(c["canon"] is not None and c["canon"] == canon(check_rows[i][1]))
             if novel[i]:
                 flags["auto_exact_novel"][i] = flags["auto_exact"][i]
+        beams = None
         if TOPK > 1:       # beam search: czy złoty linker jest wśród TOPK propozycji (też bez wskazówek)
             beams = generate(model, tokenizer, a_prompts, num_beams=TOPK, num_return=TOPK, **ft.GEN_KW)
             for i, plist in zip(a_keep, beams):
                 flags["auto_top5"][i] = float(canon(check_rows[i][1]) in {canon(q) for q in plist})
         out.update(summarize({k: flags[k] for k in AUTO_KEYS + ("auto_exact_novel",)}))
         out["test_auto_novel"] = 100.0 * float(np.mean([c["novel"] for c in a_checks if c["valid"]] or [0.0]))
+        if plaus is not None:      # wiarygodność, top-k_any i rozkład (te same miary co w finetune.py; zagregowane, bez testów istotności)
+            cm = candidate_metrics(plaus, check_rows, a_keep, a_checks, beams, train_linkers)
+            out.update({f"test_{k}": v for k, v in cm.items() if f"test_{k}" not in out})
 
     if pred_rows is not None:
         # Tryb PRED: podpowiedzi przewidziane z warheadu i E3 (nie ze złotego linkera), więc wynik jest realistyczny.
@@ -391,9 +395,17 @@ def run_baseline(model_type, variant, run_name, train_linkers, kind="freq_hints"
 _PREDICTOR = {}
 
 
+def get_plausibility():
+    """Zakresy "sensownego" linkera (długość, SA) z train; liczone raz i współdzielone przez przebiegi."""
+    if "plaus" not in _PREDICTOR:
+        _PREDICTOR["plaus"] = Plausibility(pd.read_csv(ft.DATA.train)["target"])
+        print("Sensowny linker (z train): " + _PREDICTOR["plaus"].describe())
+    return _PREDICTOR["plaus"]
+
+
 def get_hint_predictor():
     """(klasyfikator podpowiedzi, jego trafność na teście); uczony raz na cały train i współdzielony przez przebiegi."""
-    if not _PREDICTOR:
+    if "hp" not in _PREDICTOR:
         tr, te = pd.read_csv(ft.DATA.train), pd.read_csv(ft.DATA.test)
         hp = HintPredictor(tr)
         _PREDICTOR.update(hp=hp, acc=hp.accuracy(te))
@@ -445,7 +457,8 @@ def run_one(run_cfg, variant, vcfg, seed, run_name, train_linkers):
             ph = hp.predict([i for i, _ in test_check])
             pred_rows = [(strip_families(with_predicted_hints(i, L, T, S), fams), t) for (i, t), L, T, S
                          in zip(test_check, ph["linker_len"], ph["linker_type"], ph["linker_span"])]
-        metrics, flags = evaluate(model, tokenizer, test_rows, test_check, add_eos, max_in, train_linkers, auto_rows, pred_rows)
+        metrics, flags = evaluate(model, tokenizer, test_rows, test_check, add_eos, max_in, train_linkers, auto_rows, pred_rows,
+                                  get_plausibility())
         result = {"run": run_name, "model": model_type, "variant": variant, "seed": seed, "lr": lr,
                   "n_train": len(train_ds), "run_tag": RUN_TAG, **info, **metrics, **pred_acc}
         np.savez_compressed(os.path.join(PER_EX_DIR, f"{run_name}.npz"), **flags)
@@ -496,6 +509,9 @@ LIMITATIONS = [
 MAIN_METRICS = [("val_eval_loss", "val loss", 3), ("test_auto_exact", "AUTO exact %", 1), ("test_auto_top5", "AUTO top5 %", 1),
                 ("test_auto_exact_novel", "AUTO exact na nowych %", 1), ("test_auto_all_ok", "AUTO valid+skład. %", 1),
                 ("test_auto_novel", "AUTO novel %", 1), ("epochs_run", "epoki", 1)]
+PLAUS_METRICS = [("test_auto_top3_any", "top3_any %", 1), ("test_auto_top5_any", "top5_any %", 1), ("test_auto_plausible", "sensowny %", 1),
+                 ("test_auto_beam_plausible", "sensowne w beam %", 1), ("test_auto_beam_distinct", "różne sensowne", 2),
+                 ("test_auto_len_tv", "rozkład długości TV %", 1), ("test_auto_type_tv", "rozkład typu TV %", 1)]
 PRED_METRICS = [("test_pred_exact", "PRED exact %", 1), ("test_pred_exact_novel", "PRED exact na nowych %", 1),
                 ("test_pred_valid", "PRED valid %", 1), ("pred_len_within1", "podp. długość ±1 %", 1),
                 ("pred_type_acc", "podp. typ %", 1), ("pred_span_within1", "podp. rozpiętość ±1 %", 1)]
@@ -516,7 +532,7 @@ def report_model(model, d):
     """Tekst raportu dla jednego modelu + wnioski + wiersze do summary.csv."""
     variants = [v for v in VARIANTS if v in set(d["variant"])]
     rows, summary = [], []
-    tables = {"main": MAIN_METRICS, "pred": PRED_METRICS, "oracle": REPORT_METRICS}
+    tables = {"main": MAIN_METRICS, "plaus": PLAUS_METRICS, "pred": PRED_METRICS, "oracle": REPORT_METRICS}
     trows = {k: [] for k in tables}
     for v in variants:
         g = d[d["variant"] == v]
@@ -530,6 +546,12 @@ def report_model(model, d):
             "Model nie wie nic o linkerze (tokeny neutralne). `na nowych` = exact tylko na przykładach z linkerem spoza train "
             "(miara prawdziwej generacji). Baseline'y `baseline_nn` i `baseline_freq_auto` są w tym samym trybie.", "",
             md_table(heads(MAIN_METRICS), trows["main"]), "",
+            "### 1b. Top-k i wiarygodność (bez wskazówek)", "",
+            "`top-k_any`: któraś z k propozycji beam search to KTÓRYKOLWIEK znany linker dla tej pary warhead+E3 (exact jest surowy, bo para ma często kilka linkerów). "
+            "`sensowny`: poprawny, składalny między warhead i E3, długość i SA w zakresie linkerów z train. `różne sensowne`: ile różnych sensownych propozycji "
+            "na zapytanie. `TV`: odległość rozkładu długości / typu wygenerowanych linkerów od rozkładu linkerów testu (0 = identyczne). "
+            "Miary zagregowane (średnia ± odchylenie z ziaren), bez testów istotności; dla baseline'ów bez uczenia brak części kolumn.", "",
+            md_table(heads(PLAUS_METRICS), trows["plaus"]), "",
             "### 2. Podpowiedzi PRZEWIDZIANE z warheadu i E3 (PRED)", "",
             "Długość, typ i rozpiętość przewiduje las losowy uczony tylko na train; kolumny `podp.` to jego trafność na teście.", "",
             md_table(heads(PRED_METRICS), trows["pred"]), "",

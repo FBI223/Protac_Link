@@ -14,7 +14,9 @@ Model to BART (6+6 warstw, ok. 47 mln parametrów) trenowany od zera, a potem do
 
 `finetune.py` raportuje na teście (`summary.md`, sekcja 1) **tryb AUTO** (wynik główny: model dostaje tylko warhead i E3), **PRED** (podpowiedzi przewidziane z warheadu i E3),
 baseline'y bez uczenia (`baseline_nn_*`, `baseline_freq_*`), exact na linkerach spoza train (`*_exact_novel`) oraz przeciek test → train; tryb z podpowiedziami ze złotego linkera
-(ORACLE) jest w sekcji 2 jako górna granica. Wyłączysz to przez `HONEST_EVAL = False` w USTAWIENIACH `finetune.py` (`PRED_HINTS` wyłącza tylko PRED). Te same liczby
+(ORACLE) jest w sekcji 2 jako górna granica. Dodatkowo w AUTO: **top-k** (k = 3, 5, 10; `AUTO_BEAMS` = liczba propozycji beam search) i **top-k_any**, **wiarygodność** (poprawny + składalny + długość i SA w zakresie linkerów z train) z liczbą różnych
+sensownych propozycji oraz **odległość rozkładów** długości i typu od linkerów testu (`auto_len_tv`, `auto_type_tv` z odniesieniem `ref_*_tv`), raport sekcje 1a i 1b. Filtr „sensowny" odrzuca oczywiste śmieci,
+a nie dowodzi działania biologicznego. Wyłączysz to przez `HONEST_EVAL = False` w USTAWIENIACH `finetune.py` (`PRED_HINTS` wyłącza tylko PRED). Te same liczby
 (na tych samych przykładach) liczy ablacja, więc wynik z `finetune.py` jest porównywalny z wariantem `pretrained` z ablacji.
 
 Augmentacja SMILES w fine-tuningu (`training.finetune.augment_smiles`, **domyślnie wyłączona**: ablacja nie wykazała efektu na exact; wariant `augment` w ablacji pozwala ją porównać): `train_utils.AugmentedDataset` przy każdym pobraniu przykładu losuje notację SMILES

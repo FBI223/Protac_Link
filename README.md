@@ -135,7 +135,18 @@ Dodatkowe miary i punkty odniesienia:
 - **przeciek test → train po podobieństwie warheadów** (Tanimoto), raportowany przez `prepare_finetune_data` i na początku `summary.md` ablacji. Split `target`
   nie ma wspólnych celów, ale zmierzono, że ok. 15% testu ma warhead z Tanimoto >= 0,7 w train (analogi tej samej serii), a ok. 31% >= 0,5; identyczny warhead 6%.
 
-Klasyfikator podpowiedzi jest na razie słaby (długość ±1: ok. 29%, typ: 52%, rozpiętość ±1: 31%), więc PRED mieści się między AUTO a ORACLE bliżej AUTO.
+Klasyfikator podpowiedzi jest na razie słaby (długość ±1: ok. 29%, typ: 52%, rozpiętość ±1: 31%). Zmierzone: PRED (exact 2,3%) wyszedł gorzej niż AUTO (3,7%),
+bo błędne podpowiedzi zawężają model do złej długości; przy takiej trafności lepiej nie podawać podpowiedzi wcale.
+
+**Exact jest miarą surową**, bo ten sam warhead i E3 mają w danych często kilka linkerów (sufit exact ok. 48%). Dlatego w trybie AUTO raportujemy też:
+- **top-k** (k = 3, 5, 10, beam search): czy złoty linker jest wśród propozycji, oraz **top-k_any**: czy któraś propozycja to którykolwiek znany linker dla tej pary;
+- **wiarygodność:** linker jest „sensowny", gdy jest poprawny (SMILES z dwoma `*`), składalny między warhead i E3, ma długość w zakresie linkerów z train (percentyle 1-99)
+  i SA nie gorsze niż percentyl 99 z train. Raportujemy % sensownych wyników zachłannych, % sensownych wśród propozycji beam search i liczbę **różnych** sensownych propozycji na zapytanie;
+- **zgodność rozkładów:** odległość (total variation, 0% = identyczne) rozkładu długości i typu wygenerowanych linkerów od rozkładu linkerów testu, z odniesieniem
+  (`ref_*_tv`: tyle różni się rozkład linkerów train od testu).
+
+Te miary nie poprawiają modelu, tylko uczciwiej go oceniają: filtr „sensowny" odrzuca oczywiste śmieci, ale **nie dowodzi działania biologicznego** (brak dockingu i oceny kompleksu trójskładnikowego).
+Liczą je `finetune.py` (`summary.md`, sekcje 1a i 1b) i ablacja (tabela 1b); kod w `training/honest_generation.py`.
 
 ## Modele i stan
 

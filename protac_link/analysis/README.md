@@ -53,6 +53,9 @@ wymiarach, a nie generowanie. Dlatego raport (`summary.md`) ma trzy tabele, od n
 - **Warianty `no_e3`, `no_tgt`, `no_e3_tgt` i `no_augment` usunięto:** po decyzjach z ablacji `full` tokeny `[E3_x]`/`[TGT_x]` i augmentacja są wyłączone
   w `config.yaml`, więc byłyby tożsame z bazą (`pretrained`). Wariant `augment` (augmentacja włączona) zostaje do porównania z bazą.
   Pytanie odwrotne (czy dodanie E3/celu coś daje) wymaga włączenia `use_e3_token`/`use_target_token` w config.yaml i ponownego `prepare_finetune_data`.
+- Raport ma tabelę **1b: top-k i wiarygodność** (`top3_any`, `top5_any`, `sensowny`, `sensowne w beam`, `różne sensowne`, rozkład długości i typu TV; kod w `training/honest_generation.py`, te same
+  definicje co w `finetune.py`). To miary zagregowane (średnia ± odchylenie z ziaren) bez testów istotności; liczone są dla wariantów z modelem, nie dla baseline'ów. Zakres „sensownego" linkera
+  (długość, SA) jest wyznaczany z train i wypisywany w logu (`Sensowny linker (z train): ...`).
 - `PRED_HINTS` (klasyfikator podpowiedzi, uczony raz na train), `TOPK` (beam search w trybie AUTO) i `SAMPLE_PROMPTS` to ustawienia na górze `ablation.py`.
 - Dropout tokenów jest teraz dwuczęściowy (`data.token_dropout_all` + `data.token_dropout`, patrz `data/README.md`), więc `no_dropout` mierzy realną wartość trybu AUTO;
   wcześniej niezależne losowanie dawało wejście bez żadnej wskazówki w ok. 0,1% przykładów, a wynik AUTO nie mówił nic o dropoutcie.
