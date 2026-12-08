@@ -95,7 +95,8 @@ training:
   finetune:
     batch_size: 64                # efektywny batch
     per_device_batch_size: 64     # batch na kartę; reszta w akumulacji gradientu (przy braku pamięci GPU zmniejsz)
-    learning_rates: [0.00001, 0.00003]   # każdy LR to osobny przebieg; ablacja bierze ten z najniższym val loss
+    #learning_rates: [0.00001, 0.00003]   # każdy LR to osobny przebieg; ablacja bierze ten z najniższym val loss
+    learning_rates: [0.00001]
     scratch_learning_rate: 0.0003 # LR modelu bez pretreningu w ablacji (losowe wagi zwykle wymagają wyższego)
     epochs: 20                    # maks. epok (early stopping zatrzyma wcześniej); przy STOP_RULE="fixed" w ablacji dokładna liczba epok
     patience: 5                   # epoki bez poprawy val loss, po których early stopping kończy trening

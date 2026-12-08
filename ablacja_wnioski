@@ -1,0 +1,19 @@
+Co się opłaciło
+Pretraining. Bez niego model jest wyraźnie gorszy (poprawnych linkerów 83,6% zamiast 88,9%, a trafień w linker z bazy 22,7% zamiast 33,7%). Pretraining zastępuje też dane: z 10% zbioru fine-tuningu daje prawie taki sam poziom jak z całym. To największy zysk w projekcie.
+
+Długość [L_n] i typ [LINK_x]. Bez nich model przestaje słuchać poleceń: zgodność z długością spada z 91% do 37%, a z typem z 99,9% do 58%. Jeśli chcesz sterować linkerem, te tokeny są niezbędne.
+
+Rozpiętość [SPAN_n]. Też się opłaciła. Bez niego zgodność z rozpiętością spada z 93% do 58%, a trafień w linker z bazy o 8,6 punktu. To informacja, której nie ma w długości.
+
+Co się raczej nie opłaciło
+[E3_x] i [TGT_x]. Wynik bez nich jest praktycznie taki sam (różnica mniejsza niż szum). Powód: na splicie target model dostaje zupełnie nowe białka, więc klasa celu nic mu nie podpowiada. Klasę ligazy i tak widać w SMILES-ie ligandu. Te tokeny można rozważyć do usunięcia, ale dopiero po sprawdzeniu na 3 ziarnach.
+
+Augmentacja SMILES. Poprawia tylko wewnętrzną miarę uczenia (val loss 1,030 vs 1,048), a na generowanych linkerach nie widać różnicy. Nie zaszkodziła, ale nie udowodniła, że działa.
+
+Co jest nierozstrzygnięte
+Dropout tokenów. Wygląda, jakby szkodził (bez niego wynik lepszy o 1,7 pkt), ale test zawsze podaje wszystkie tokeny, a dropout służy do sytuacji, gdy ich nie podajesz. Ablacja mierzy tylko koszt, nie zysk, więc nie wolno z niej wyciągać wniosku.
+
+Czy ablacja była warta zachodu
+Tak. Dzięki niej wiem, że [L_n], [LINK_x], [SPAN_n] i pretraining się opłacają. Poza tym [E3_x] i [TGT_x] prawdopodobnie można wyrzucić, co uprości projekt, a nie wiedziałbym o tym bez porównania. Brakuje jeszcze dwóch rzeczy: kilku ziaren i testu na wejściach bez tokenów (dla dropoutu).
+
+Jedna uczciwa uwaga: nawet z najlepszymi tokenami model przewyższa trywialny baseline (“weź najczęstszy linker o tej długości, typie i rozpiętości”) o ok. 13 punktów w trafianiu linkerów z bazy (33,7% vs 20,5%). Duża część wyniku wynika z tego, że te same linkery powtarzają się w train i teście.

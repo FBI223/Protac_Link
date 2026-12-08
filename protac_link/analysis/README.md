@@ -21,7 +21,7 @@ Skrypty pomocnicze do oceny wyników; żaden nie jest potrzebny do samego trenin
 - Metryki `exact_any` i `test_exact_ceiling` (sufit `exact` dla par warhead+E3 z wieloma linkerami) liczone są tak samo jak w `finetune`;
   próbki do generacji (`TEST_GEN_SAMPLES`, `SAMPLE_PROMPTS`) są losowe ze stałym ziarnem, więc wszystkie warianty widzą te same przykłady.
 - LR wariantów z pretreningiem jest brany automatycznie z wyników `finetune.py` (przebieg z najniższym `val_eval_loss`; bez wyników skrypt
-  przerywa z komunikatem). Żeby wymusić wartość, zostaw w `training.finetune.learning_rates` (config.yaml) tylko ją. LR bez pretreningu to
+  przerywa z komunikatem). Żeby wymusić wartość, zostaw w `training.finetune.learning_rates` (config.yaml) tylko ją (wyniki innych LR z katalogu są wtedy ignorowane). LR bez pretreningu to
   `training.finetune.scratch_learning_rate`.
 - Nowe warianty: `no_span` (bez `[SPAN_n]`) i `no_augment` (bez augmentacji SMILES warheadu/E3 w treningu); `no_cond` usuwa też `[SPAN_n]`.
   Zgodność z `[SPAN_n]` to flaga `span_ok` (wchodzi do `all_ok`); raport ma też SA score i odsetek PAINS. `baseline_freq` wybiera linker o zadanej długości, typie i rozpiętości.

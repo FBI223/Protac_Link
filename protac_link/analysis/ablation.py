@@ -226,9 +226,11 @@ def evaluate(model, tokenizer, prompt_rows, check_rows, add_eos, max_in, train_l
 
 
 def best_ft_lr(model_type):
-    """LR fine-tuningu dla wariantów z pretreningiem: najlepszy (najniższy val_eval_loss) z wyników finetune.py."""
+    """LR fine-tuningu dla wariantów z pretreningiem: najlepszy (najniższy val_eval_loss) z wyników finetune.py.
+    Bierzemy pod uwagę tylko LR wymienione teraz w config.yaml (training.finetune.learning_rates): zostaw tam jedną wartość, żeby ją wymusić."""
     rows = [json.load(open(f)) for f in glob.glob(os.path.join(ft.RESULTS_DIR, "*.json"))]
-    rows = [r for r in rows if r.get("model") == model_type and "val_eval_loss" in r]
+    rows = [r for r in rows if r.get("model") == model_type and "val_eval_loss" in r
+            and any(abs(float(r["lr"]) - lr) < 1e-12 for lr in ft.FT_LRS)]
     if not rows:
         raise SystemExit(f"Brak wyników fine-tuningu dla {model_type} w {ft.RESULTS_DIR}. Uruchom najpierw finetune.py "
                          f"(LR do sprawdzenia to training.finetune.learning_rates w config.yaml).")
