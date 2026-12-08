@@ -10,5 +10,5 @@ Małe moduły używane przez wszystkie pozostałe podpakiety (jedno źródło pr
 | `markdown.py` | `md_table`, `df_to_md`: tabele Markdown do raportów |
 | `protac_format.py` | format wejścia modelu i reguły tokenów: `build_input`, `linker_type` (PEG/ALKYL/CYCLIC/LINEAR), `e3_class`, `target_class` (słowa kluczowe `TARGET_KEYWORDS`; klasa `BCL2` obejmuje BCL-2/BCL-xL/BCL-W/MCL-1/BAX/BAK, a nie BCL6), słowniki tokenów `LINK`/`E3`/`TGT`; `split_input(inp)` rozbija wejście modelu na tokeny sterujące, warhead i E3 |
 
-Format wejścia (`build_input`): `[L_n] [LINK_x] [SPAN_n] [E3_x] [TGT_x] warhead* <SEP> E3*` (`linker_span(linker)` = liczba wiązań między dwoma `*`; `props.py`: SA, PAINS, rotowalność, donory H linkera). Zmiana reguł klas (typ linkera, klasa
+Format wejścia (`build_input`): `[L_n] [LINK_x] [SPAN_n] [E3_x] [TGT_x] warhead* <SEP> E3*` (`linker_span(linker)` = liczba wiązań między dwoma `*`; `props.py`: SA, PAINS, rotowalność, donory H linkera; `pains_touches` = PAINS tylko tam, gdzie wzorzec dotyka atomów linkera, używane przy filtrze kandydatów w `inference/infer.py`). Zmiana reguł klas (typ linkera, klasa
 ligazy lub celu) odbywa się **tylko tu**; nowy token wymaga też przebudowania tokenizera i powtórzenia pretrainingu.

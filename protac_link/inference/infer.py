@@ -30,6 +30,12 @@ Scenariusz = zestaw tokenów w wejściu modelu  [L_n] [LINK_x] [SPAN_n] [E3_x] [
 Wynik w inference_runs/<nazwa>/:  results.json (wszystko, co potrzebne do rysowania), results.csv (tabela), a potem automatycznie
 report.html, cases/*.png i scenario_summary.png (rysuje inference/render.py; można go uruchomić osobno na gotowym results.json).
 Dla każdego scenariusza generujemy 1 wynik zachłanny (greedy) + (SAMPLES - 1) próbkowanych, żeby zobaczyć też różnorodność.
+
+FILTR I RANKING (pole "ranked" w results.json, sekcja "Ranking po filtrze" w raporcie): z puli CANDIDATES kandydatów na scenariusz
+(greedy + próbkowane) zostają linkery, które: (1) spełniają warunki z tokenów i dają się złożyć między warhead i E3 (all_ok),
+(2) nie mają wzorca PAINS dotykającego atomów linkera (PAINS w samym warheadzie/E3 nie jest winą linkera), (3) mają SA <= SA_MAX.
+Unikalne linkery są sortowane: najpierw częstość w puli (co model powtarza, w tym jest pewniejszy), potem rosnące SA.
+Filtr nie zmienia modelu ani samples[0] (greedy), tylko wybiera z puli to, co warto pokazać; gdy nic nie przejdzie, ranking jest pusty.
 """
 import argparse
 import datetime
@@ -57,7 +63,10 @@ MODEL = None                  # nazwa przebiegu (np. "bart_bpe_ft_lr1e-05") albo
 N_CASES = 6                   # ile przypadków z testu (po jednym na klasę celu, potem uzupełniane)
 TARGET_CLASS_FILTER = None    # np. "KINASE": tylko przypadki z tą klasą celu
 SCENARIOS = ["auto", "dlugosc_typ", "rozpietosc", "pelne", "typy", "dlugosci"]
-SAMPLES = 4                   # wyników na scenariusz: 1 zachłanny + (SAMPLES-1) próbkowanych
+SAMPLES = 4                   # ile wyników pokazać na scenariusz: 1 zachłanny + (SAMPLES-1) próbkowanych
+CANDIDATES = 32               # wielkość puli kandydatów na scenariusz (1 zachłanny + próbkowane) do filtra i rankingu; 1 = bez rankingu
+SA_MAX = 4.0                  # filtr: linker z SA score powyżej tej wartości odpada (typowe linkery PROTAC mają SA ok. 2)
+RANK_TOP = 5                  # ile najlepszych kandydatów po filtrze pokazać w rankingu
 TEMPERATURE = 1.0             # temperatura próbkowania (wyższa = bardziej różnorodnie, ale więcej błędów)
 TOP_P = 0.95
 SEED = 0
@@ -237,8 +246,49 @@ def describe(linker):
     return m.GetNumHeavyAtoms(), linker_type(linker)
 
 
+def sample_record(chk, linker, kind, inp):
+    """Wynik check_sample + opis linkera -> rekord zapisywany w results.json (wspólny dla próbek i listy rankingowej)."""
+    n_atoms, ltype = describe(linker)
+    return {"kind": kind, "linker": linker, "valid": bool(chk["valid"]), "len_ok": chk["len_ok"],
+            "type_ok": chk["type_ok"], "span_ok": chk["span_ok"], "span": linker_span(linker),
+            "asm": bool(chk["asm"]), "all_ok": bool(chk["all_ok"]), "novel": bool(chk["novel"]),
+            "n_atoms": n_atoms, "type": ltype, "sa": chk["sa"], "pains_linker": chk.get("pains_linker")}
+
+
+def passes_filter(rec):
+    """
+    Filtr jakości kandydata (uczciwa wersja): (1) spełnia warunki z tokenów i da się złożyć (all_ok),
+    (2) żaden wzorzec PAINS nie dotyka atomów LINKERA (PAINS w warheadzie/E3 nie jest winą linkera),
+    (3) SA nie przekracza SA_MAX (odcina skrajnie trudne do syntezy). Brak SA (brak modułu Contrib) nie dyskwalifikuje.
+    """
+    return bool(rec["all_ok"] and rec["pains_linker"] is not True and (rec["sa"] is None or rec["sa"] <= SA_MAX))
+
+
+def rank_candidates(pool, ref):
+    """
+    Pula (lista rekordów, pierwszy = greedy) -> lista unikalnych linkerów, które przeszły filtr, posortowana:
+    najpierw częstość w puli (model powtarza to, czego jest pewny), potem rosnące SA (łatwiejsza synteza).
+    Do rekordu dodajemy count (ile razy linker wystąpił w puli) i is_ref (= linker z bazy).
+    """
+    groups = {}
+    for rec in pool:
+        groups.setdefault(rec["canon"], []).append(rec)
+    ranked = []
+    for canon_smi, recs in groups.items():
+        first = recs[0]
+        if canon_smi is None or not passes_filter(first):
+            continue
+        ranked.append({**{k: v for k, v in first.items() if k != "canon"}, "kind": "ranked", "count": len(recs),
+                       "is_ref": bool(ref and canon_smi == ref)})
+    ranked.sort(key=lambda r: (-r["count"], r["sa"] if r["sa"] is not None else 99.0))
+    return ranked[:RANK_TOP]
+
+
 def run_inference(model, tokenizer, cases, scenario_names, train_linkers, max_in):
-    """Dla każdej pary (przypadek, scenariusz): 1 wynik zachłanny + (SAMPLES-1) próbkowanych; każdy oceniony check_sample()."""
+    """
+    Dla każdej pary (przypadek, scenariusz): pula CANDIDATES kandydatów (1 zachłanny + próbkowane), każdy oceniony check_sample().
+    Pokazujemy pierwsze SAMPLES z puli (samples[0] = greedy) oraz ranking po filtrze jakości (`ranked`, patrz rank_candidates).
+    """
     add_eos, _ = make_preprocess(tokenizer, max_in)
     jobs = []                                                   # (indeks przypadku, scenariusz, wejście, opis)
     for ci, case in enumerate(cases):
@@ -248,9 +298,10 @@ def run_inference(model, tokenizer, cases, scenario_names, train_linkers, max_in
     rows = [(inp, "") for _, _, inp, _ in jobs]
     prompts, keep = build_prompts(tokenizer, rows, add_eos, max_in)
     gen_kw = dict(batch_size=64, max_new=64)
+    pool_size = max(SAMPLES, CANDIDATES)
     greedy = generate(model, tokenizer, prompts, **gen_kw)
-    sampled = generate(model, tokenizer, prompts, num_return=max(SAMPLES - 1, 1), sample=True,
-                       temperature=TEMPERATURE, top_p=TOP_P, **gen_kw) if SAMPLES > 1 else [[] for _ in prompts]
+    sampled = generate(model, tokenizer, prompts, num_return=pool_size - 1, sample=True,
+                       temperature=TEMPERATURE, top_p=TOP_P, **gen_kw) if pool_size > 1 else [[] for _ in prompts]
 
     for case in cases:
         case["scenarios"] = []
@@ -258,18 +309,18 @@ def run_inference(model, tokenizer, cases, scenario_names, train_linkers, max_in
         ci, name, inp, desc = jobs[ji]
         case = cases[ci]
         ref = canon(case["ref_linker"]) if case["ref_linker"] else None
-        samples = []
+        pool = []
         for kind, linker in [("greedy", greedy[k][0])] + [("sample", x) for x in sampled[k]]:
-            chk = check_sample(inp, linker, train_linkers)
-            n_atoms, ltype = describe(linker)
-            samples.append({"kind": kind, "linker": linker, "valid": bool(chk["valid"]), "len_ok": chk["len_ok"],
-                            "type_ok": chk["type_ok"], "span_ok": chk["span_ok"], "span": linker_span(linker),
-                            "asm": bool(chk["asm"]), "all_ok": bool(chk["all_ok"]),
-                            "novel": bool(chk["novel"]), "n_atoms": n_atoms, "type": ltype,
-                            "is_ref": bool(ref and chk["canon"] == ref)})
+            chk = check_sample(inp, linker, train_linkers, linker_pains=True)
+            pool.append({**sample_record(chk, linker, kind, inp), "canon": chk["canon"], "is_ref": bool(ref and chk["canon"] == ref)})
+        samples = [{kk: v for kk, v in r.items() if kk != "canon"} for r in pool[:SAMPLES]]
+        passed = [r for r in pool if passes_filter(r)]
         case["scenarios"].append({"name": name, "desc": desc, "input": inp,
                                   "tokens": " ".join(t for t in inp.split() if re.match(r"\[(L_|LINK_|SPAN_|E3_|TGT_)", t)),
-                                  "samples": samples})
+                                  "samples": samples, "ranked": rank_candidates(pool, ref),
+                                  "pool": {"n": len(pool), "unique": len({r["canon"] for r in pool if r["canon"]}),
+                                           "all_ok": sum(r["all_ok"] for r in pool), "passed": len(passed),
+                                           "unique_passed": len({r["canon"] for r in passed})}})
     return cases
 
 
@@ -282,18 +333,25 @@ def flat_table(cases):
                 recs.append({"case": c["id"], "target": c["target_name"], "tgt_class": c["tgt_class"], "e3_class": c["e3_class"],
                              "scenario": s["name"], "tokens": s["tokens"], "sample": i, **x, "ref_linker": c["ref_linker"],
                              "warhead": c["warhead"], "e3": c["e3"]})
+            for i, x in enumerate(s.get("ranked", [])):          # ranking po filtrze: kind = "ranked", sample = pozycja w rankingu
+                recs.append({"case": c["id"], "target": c["target_name"], "tgt_class": c["tgt_class"], "e3_class": c["e3_class"],
+                             "scenario": s["name"], "tokens": s["tokens"], "sample": i, **x, "ref_linker": c["ref_linker"],
+                             "warhead": c["warhead"], "e3": c["e3"]})
     return pd.DataFrame(recs)
 
 
 # ----------------------------------------------------------------------
 def main():
-    global SAMPLES, TEMPERATURE        # ustawienia z CLI nadpisują stałe z sekcji USTAWIENIA
+    global SAMPLES, TEMPERATURE, CANDIDATES, SA_MAX, RANK_TOP    # ustawienia z CLI nadpisują stałe z sekcji USTAWIENIA
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--model", default=MODEL)
     ap.add_argument("--n-cases", type=int, default=N_CASES)
     ap.add_argument("--target-class", default=TARGET_CLASS_FILTER)
     ap.add_argument("--scenarios", nargs="+", default=SCENARIOS)
     ap.add_argument("--samples", type=int, default=SAMPLES)
+    ap.add_argument("--candidates", type=int, default=CANDIDATES, help="pula kandydatów na scenariusz do filtra i rankingu")
+    ap.add_argument("--sa-max", type=float, default=SA_MAX, help="filtr: maksymalny SA score linkera")
+    ap.add_argument("--rank-top", type=int, default=RANK_TOP, help="ile linkerów pokazać w rankingu")
     ap.add_argument("--temperature", type=float, default=TEMPERATURE)
     ap.add_argument("--seed", type=int, default=SEED)
     ap.add_argument("--run-name", default=RUN_NAME)
@@ -306,7 +364,7 @@ def main():
     ap.add_argument("--name", help="nazwa celu dla przypadku własnego (tylko opis)")
     ap.add_argument("--no-render", action="store_true", help="tylko results.json/csv, bez HTML i PNG")
     args = ap.parse_args()
-    SAMPLES, TEMPERATURE = args.samples, args.temperature
+    SAMPLES, TEMPERATURE, CANDIDATES, SA_MAX, RANK_TOP = args.samples, args.temperature, args.candidates, args.sa_max, args.rank_top
     set_seed(args.seed)
 
     model_dir = resolve_model_dir(args.model)
@@ -327,7 +385,8 @@ def main():
     out = os.path.join(OUT_ROOT, args.run_name or f"{os.path.basename(model_dir)}_{stamp}")
     os.makedirs(out, exist_ok=True)
     meta = {"model": os.path.basename(model_dir), "model_type": mtype, "split": finetune_paths(cfg).split,
-            "date": stamp, "seed": args.seed, "samples": SAMPLES, "temperature": TEMPERATURE, "top_p": TOP_P,
+            "date": stamp, "seed": args.seed, "samples": SAMPLES, "candidates": CANDIDATES, "sa_max": SA_MAX,
+            "temperature": TEMPERATURE, "top_p": TOP_P,
             "scenarios": args.scenarios}
     with open(os.path.join(out, "results.json"), "w", encoding="utf-8") as f:
         json.dump({"meta": meta, "cases": cases}, f, ensure_ascii=False, indent=1)

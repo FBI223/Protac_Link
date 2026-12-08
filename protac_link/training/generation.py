@@ -23,9 +23,9 @@ from functools import lru_cache
 import numpy as np
 import torch
 
-from protac_link.common.assemble import assemble
+from protac_link.common.assemble import assemble, role_atoms
 from protac_link.common.chem import canon, mol_or_none, n_dummies, no_stereo
-from protac_link.common.props import is_pains, linker_props
+from protac_link.common.props import is_pains, linker_props, pains_touches
 from protac_link.common.protac_format import linker_span, linker_type
 from protac_link.training.train_utils import USE_CUDA
 
@@ -120,8 +120,9 @@ def generate(model, tokenizer, prompts, *, num_beams=1, num_return=1, sample=Fal
 # ----------------------------------------------------------------------
 # Ocena
 # ----------------------------------------------------------------------
-def check_sample(inp, pred, train_linkers):
-    """Ocena jednego wygenerowanego linkera względem warunków z wejścia."""
+def check_sample(inp, pred, train_linkers, linker_pains=False):
+    """Ocena jednego wygenerowanego linkera względem warunków z wejścia.
+    linker_pains=True dodaje klucz "pains_linker": czy wzorzec PAINS dotyka atomów linkera (wolniejsze; używa infer.py)."""
     length, ltype, warhead, e3 = parse_input(inp)
     mol = mol_or_none(pred)
     valid = mol is not None and n_dummies(mol) == 2
@@ -133,12 +134,15 @@ def check_sample(inp, pred, train_linkers):
     asm = asm_mol is not None
     c = no_stereo(mol) if valid else None
     props = linker_props(mol) if valid else None
-    return {"valid": valid, "canon": c, "len_ok": len_ok, "type_ok": type_ok, "span_ok": span_ok, "asm": asm,
-            "all_ok": valid and asm and len_ok is not False and type_ok is not False and span_ok is not False,
-            "novel": valid and c not in train_linkers,
-            "pains": is_pains(asm_mol) if asm else None,
-            "sa": props["sa"] if props else None, "rot_ratio": props["rot_ratio"] if props else None,
-            "hbd": props["hbd"] if props else None}
+    out = {"valid": valid, "canon": c, "len_ok": len_ok, "type_ok": type_ok, "span_ok": span_ok, "asm": asm,
+           "all_ok": valid and asm and len_ok is not False and type_ok is not False and span_ok is not False,
+           "novel": valid and c not in train_linkers,
+           "pains": is_pains(asm_mol) if asm else None,
+           "sa": props["sa"] if props else None, "rot_ratio": props["rot_ratio"] if props else None,
+           "hbd": props["hbd"] if props else None}
+    if linker_pains:
+        out["pains_linker"] = pains_touches(asm_mol, role_atoms(asm_mol)["linker"]) if asm else None
+    return out
 
 
 def quality_means(checks, prefix=""):

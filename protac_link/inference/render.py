@@ -51,8 +51,15 @@ def sample_image(case, smp, size, fmt, full=True):
     return draw_fragment(smp["linker"], "linker", (size[0] // 2 + 60, size[1] // 2 + 40) if full else size, fmt)
 
 
+def pct_pool(sc):
+    """% kandydatów z puli, którzy przeszli filtr jakości (łącznie po przypadkach; nan, gdy brak informacji o puli)."""
+    pools = [s["pool"] for _, s in sc if s.get("pool")]
+    total = sum(p["n"] for p in pools)
+    return 100.0 * sum(p["passed"] for p in pools) / total if total else float("nan")
+
+
 def stats_table(cases):
-    """Statystyki na scenariusz (zbiorczo po wszystkich przypadkach): zachłanny wynik i próbki osobno."""
+    """Statystyki na scenariusz (zbiorczo po wszystkich przypadkach): zachłanny wynik i próbki osobno oraz skuteczność filtra jakości."""
     rows = []
     names = list(dict.fromkeys(s["name"] for c in cases for s in c["scenarios"]))
     for name in names:
@@ -72,7 +79,9 @@ def stats_table(cases):
                      "greedy_span_ok": pct(x["span_ok"] for x in greedy if x.get("span_ok") is not None),
                      "greedy_identyczny_z_baza": pct(x["is_ref"] for x in greedy),
                      "probki_all_ok": pct(x["all_ok"] for x in smp),
-                     "probki_nowe": pct(x["novel"] for x in valid_smp)})
+                     "probki_nowe": pct(x["novel"] for x in valid_smp),
+                     # filtr jakości (puste, gdy wynik pochodzi z wersji bez rankingu)
+                     "pula_po_filtrze": pct_pool(sc), "ranking_niepusty": pct(bool(s["ranked"]) for _, s in sc if "ranked" in s)})
     return pd.DataFrame(rows)
 
 
@@ -140,6 +149,11 @@ def case_figure(case, path, cols=3):
         g = s["samples"][0]
         cells.append((sample_image(case, g, size, "png"),
                       f"{s['name']}  {s['tokens']}\n{verdict_text(g)}", "#008a17" if g["all_ok"] else "#c0282a"))
+        top = s["ranked"][0] if s.get("ranked") else None       # najlepszy kandydat po filtrze (jeśli inny niż zachłanny)
+        if top and top["linker"] != g["linker"]:
+            sa = "" if top.get("sa") is None else f", SA {top['sa']:.2f}"
+            cells.append((sample_image(case, top, size, "png"),
+                          f"{s['name']} · #1 po filtrze (×{top['count']}{sa})\n{verdict_text(top)}", "#008a17"))
     rows = int(np.ceil(len(cells) / cols))
     fig, axes = plt.subplots(rows, cols, figsize=(5.2 * cols, 4.0 * rows), squeeze=False)
     for ax in axes.ravel():
@@ -154,7 +168,7 @@ def case_figure(case, path, cols=3):
     fig.legend(handles=handles, loc="lower center", ncol=3, frameon=False, fontsize=9)
     fig.suptitle(f"Przypadek {case['id']}: {case['target_name'] or case['tgt_class']}, ligaza {case['e3_class']} (źródło: {case['source']})",
                  x=0.01, ha="left", fontsize=12, color=INK)
-    fig.text(0.01, 0.005 + 0.0, "Tytuły scenariuszy: nazwa + tokeny podane modelowi; wynik zachłanny (greedy).", fontsize=8, color=INK2)
+    fig.text(0.01, 0.005 + 0.0, "Tytuły scenariuszy: nazwa + tokeny podane modelowi; wynik zachłanny (greedy) oraz #1 po filtrze jakości, gdy różni się od greedy.", fontsize=8, color=INK2)
     fig.tight_layout(rect=(0, 0.04, 1, 0.97))
     fig.savefig(path, dpi=130, bbox_inches="tight")
     plt.close(fig)
@@ -185,17 +199,26 @@ def _b(text, state):
     return f'<span class="b {cls}">{mark}{html.escape(text)}</span>'
 
 
-def sample_card(case, s, idx):
-    """Karta jednego wyniku: obraz (PROTAC dla zachłannego, sam linker dla próbek), SMILES i znaczki spełnionych warunków."""
-    x = s["samples"][idx]
-    greedy = idx == 0
-    img = sample_image(case, x, (400, 290) if greedy else (230, 160), "svg", full=greedy)
+def sample_card(case, s, idx, ranked=False):
+    """Karta jednego wyniku: obraz (PROTAC dla zachłannego i dla nr 1 rankingu, sam linker dla reszty), SMILES i znaczki warunków.
+    ranked=True: karta z listy rankingowej (po filtrze jakości), tytuł z pozycją i częstością w puli."""
+    x = s["ranked"][idx] if ranked else s["samples"][idx]
+    greedy = idx == 0 and not ranked
+    full = greedy or (ranked and idx == 0)
+    img = sample_image(case, x, (400, 290) if full else (230, 160), "svg", full=full)
     body = img if img else '<div class="noimg">niepoprawny SMILES</div>'
-    title = "wynik zachłanny (greedy)" if greedy else f"próbka {idx}"
+    if ranked:
+        title = f"#{idx + 1} w rankingu (wystąpił {x['count']}× w puli {s['pool']['n']})"
+    else:
+        title = "wynik zachłanny (greedy)" if greedy else f"próbka {idx}"
     desc = f"linker: {x['n_atoms']} at., {x['type']}" if x["valid"] else "niepoprawny linker"
+    if x.get("sa") is not None:
+        desc += f" · SA {x['sa']:.2f}"
     badges = [_b("poprawny SMILES", x["valid"]), _b("długość zgodna z [L_n]", x["len_ok"]), _b("typ zgodny z [LINK_x]", x["type_ok"]),
               _b("rozpiętość zgodna z [SPAN_n]", x.get("span_ok")), _b("pasuje między warhead i E3", x["asm"]),
               _b("nowy (spoza train)" if x["novel"] else "znany z train", "info") if x["valid"] else ""]
+    if x.get("pains_linker") is not None:
+        badges.append(_b("bez PAINS w linkerze", not x["pains_linker"]))
     if x["is_ref"]:
         badges.append(_b("= linker z bazy", "info"))
     return (f'<div class="card {"ok" if x["all_ok"] else "bad"}">{body}<div class="cap"><b>{title}</b> · {desc}</div>'
@@ -217,8 +240,15 @@ def case_html(case):
              f'<div class="inputs">{"".join(inputs)}</div>']
     for s in case["scenarios"]:
         cards = "".join(sample_card(case, s, i) for i in range(len(s["samples"])))
+        ranking = ""
+        if s.get("pool"):
+            pool = s["pool"]
+            head = (f'<div class="note">Ranking po filtrze jakości (all_ok + brak PAINS w linkerze + SA ≤ SA_MAX): z puli {pool["n"]} kandydatów '
+                    f'({pool["unique"]} unikalnych) filtr przeszło {pool["passed"]} ({pool["unique_passed"]} unikalnych).</div>')
+            top = "".join(sample_card(case, s, i, ranked=True) for i in range(len(s["ranked"])))
+            ranking = head + (f'<div class="cards">{top}</div>' if top else '<div class="note"><b>Żaden kandydat nie przeszedł filtra.</b></div>')
         parts.append(f'<div class="scen"><h3>{html.escape(s["name"])} <span class="meta">— {html.escape(s["desc"])}</span></h3>'
-                     f'<div class="tok">tokeny: {html.escape(s["tokens"])}</div><div class="cards">{cards}</div></div>')
+                     f'<div class="tok">tokeny: {html.escape(s["tokens"])}</div><div class="cards">{cards}</div>{ranking}</div>')
     return "\n".join(parts)
 
 
@@ -235,7 +265,7 @@ def write_html(data, df, summary_png, path):
     meta = data["meta"]
     img = base64.b64encode(open(summary_png, "rb").read()).decode()
     head = f"""<h1>Inferencja modelu {html.escape(meta['model'])}</h1>
-<div class="meta">split: {meta['split']} · ziarno {meta['seed']} · wyników na scenariusz: {meta['samples']} (1 zachłanny + próbkowane, T={meta['temperature']}, top-p {meta['top_p']}) · {meta['date']}</div>
+<div class="meta">split: {meta['split']} · ziarno {meta['seed']} · pokazanych wyników na scenariusz: {meta['samples']} (1 zachłanny + próbkowane, T={meta['temperature']}, top-p {meta['top_p']}) · pula do rankingu: {meta.get('candidates', '–')}, SA ≤ {meta.get('sa_max', '–')} · {meta['date']}</div>
 {role_legend_html()}
 <p class="note"><b>Jak czytać.</b> Model dostaje warhead i ligand E3 z punktami przyłączenia (*) oraz tokeny sterujące
 ([L_n] długość linkera, [LINK_x] typ, [SPAN_n] rozpiętość = liczba wiązań między punktami przyłączenia, [E3_x] klasa ligazy, [TGT_x] klasa celu) i generuje linker. Każdy scenariusz to inna kombinacja
@@ -245,7 +275,8 @@ Zielona ramka = wynik spełnia warunki (all_ok), czerwona = nie; znaczki ✓/✗
 <h2>Podsumowanie scenariuszy</h2>
 <img class="sum" src="data:image/png;base64,{img}">
 {df_html(df.round(1))}
-<p class="note">Kolumny w %: greedy_* = wynik zachłanny, probki_* = wyniki próbkowane; greedy_len_ok / type_ok / span_ok liczone tylko tam, gdzie scenariusz podaje długość / typ / rozpiętość.</p>"""
+<p class="note">Kolumny w %: greedy_* = wynik zachłanny, probki_* = wyniki próbkowane; greedy_len_ok / type_ok / span_ok liczone tylko tam, gdzie scenariusz podaje długość / typ / rozpiętość.
+pula_po_filtrze = odsetek kandydatów z puli, którzy przeszli filtr jakości (all_ok + brak PAINS w linkerze + SA ≤ SA_MAX); ranking_niepusty = odsetek przypadków, dla których cokolwiek przeszło filtr.</p>"""
     body = "\n".join(case_html(c) for c in data["cases"])
     with open(path, "w", encoding="utf-8") as f:
         f.write(f"<!DOCTYPE html><html lang='pl'><head><meta charset='utf-8'><title>Inferencja {html.escape(meta['model'])}</title>"

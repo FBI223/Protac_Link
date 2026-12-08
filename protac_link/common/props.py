@@ -67,11 +67,30 @@ def linker_props(linker_mol):
             "hbd": float(Lipinski.NumHDonors(mol))}
 
 
-def is_pains(mol):
-    """True, gdy cząsteczka (złożony PROTAC) pasuje do któregokolwiek wzorca PAINS."""
+def _pains_catalog():
+    """Katalog PAINS tworzony raz na proces."""
     global _PAINS
     if _PAINS is None:
         params = FilterCatalogParams()
         params.AddCatalog(FilterCatalogParams.FilterCatalogs.PAINS)
         _PAINS = FilterCatalog(params)
-    return _PAINS.HasMatch(mol)
+    return _PAINS
+
+
+def is_pains(mol):
+    """True, gdy cząsteczka (złożony PROTAC) pasuje do któregokolwiek wzorca PAINS."""
+    return _pains_catalog().HasMatch(mol)
+
+
+def pains_touches(mol, atom_indices):
+    """
+    True, gdy któryś wzorzec PAINS w cząsteczce obejmuje choć jeden z podanych atomów (np. atomy linkera z role_atoms()).
+    Wzorce leżące w całości w warheadzie albo w ligandzie E3 nie liczą się: linker nic na nie nie wpływa,
+    więc nie powinny dyskwalifikować wygenerowanego linkera.
+    """
+    wanted = set(atom_indices)
+    for entry in _pains_catalog().GetMatches(mol):
+        for match in entry.GetFilterMatches(mol):
+            if any(mol_idx in wanted for _, mol_idx in match.atomPairs):
+                return True
+    return False
