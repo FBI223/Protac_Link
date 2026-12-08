@@ -45,7 +45,7 @@ from protac_link.training.train_utils import (LengthBucketTrainer, batch_plan, c
 # ----------------------------------------------------------------------
 MODE = "train"                 # "train" = trenuj i oceń; "report" = tylko odbuduj tabelę z zapisanych wyników
 ONLY = []                      # filtr przebiegów (podciągi nazw), np. ["bart"] albo ["bart_bpe_ft_lr1e-05"]; [] = wszystkie
-RECOMPUTE = False              # True = policz od nowa także przebiegi z gotowym wynikiem
+RECOMPUTE = True              # True = policz od nowa także przebiegi z gotowym wynikiem
 
 VAL_GEN_SAMPLES = 1000         # ile przykładów walidacji do oceny generacji (None = wszystkie)
 TEST_GEN_SAMPLES = None        # ile przykładów testu do oceny generacji (None = wszystkie)

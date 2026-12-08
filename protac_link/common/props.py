@@ -7,14 +7,35 @@ Własności chemiczne do oceny jakości wygenerowanych linkerów (standard w pra
 Własności linkera liczymy po zastąpieniu punktów przyłączenia '*' atomem węgla (poprawne walencje i donory H).
 Same wartości bezwzględne nic nie mówią (PROTAC-i mają wysokie SA), więc raporty porównują je z prawdziwymi linkerami z bazy.
 """
-from rdkit import Chem
+import os
+import sys
+
+from rdkit import Chem, RDConfig
 from rdkit.Chem import Lipinski, rdMolDescriptors
 from rdkit.Chem.FilterCatalog import FilterCatalog, FilterCatalogParams
 
-try:
-    from rdkit.Contrib.SA_Score import sascorer
-except ImportError:          # RDKit bez katalogu Contrib: SA score pomijamy (metryka = brak)
-    sascorer = None
+
+def _load_sascorer():
+    """SA score z RDKit Contrib. Wersja z pip ma pakiet rdkit.Contrib, a conda trzyma moduł w share/RDKit/Contrib/SA_Score
+    (poza pakietem), więc próbujemy obu miejsc. Zwraca None, gdy modułu nie ma (wtedy SA = brak)."""
+    try:
+        from rdkit.Contrib.SA_Score import sascorer
+        return sascorer
+    except ImportError:
+        pass
+    path = os.path.join(RDConfig.RDContribDir, "SA_Score")
+    if os.path.isdir(path):
+        sys.path.append(path)
+        try:
+            import sascorer
+            return sascorer
+        except ImportError:
+            pass
+    print("[props] UWAGA: brak modułu SA_Score w RDKit Contrib - SA score nie będzie liczony (wartości nan).")
+    return None
+
+
+sascorer = _load_sascorer()
 
 _DUMMY = Chem.MolFromSmarts("[#0]")
 _CARBON = Chem.MolFromSmiles("C")

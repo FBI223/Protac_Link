@@ -68,10 +68,12 @@ PATIENCE = ft.PATIENCE                           # epoki bez poprawy eval_loss, 
 # ----------------------------------------------------------------------
 MODE = "run"                       # "run" = licz brakujące przebiegi i zrób podsumowanie; "report" = tylko podsumowanie
 MODELS = ["bart"]                  # które modele z config.yaml (obecnie tylko BART)
-SEEDS = [0, 1, 2]                  # ziarna (więcej = pewniejsze wnioski; min. 2, żeby policzyć odchylenie)
+#SEEDS = [0, 1, 2]                  # ziarna (więcej = pewniejsze wnioski; min. 2, żeby policzyć odchylenie)
+SEEDS = [0]
 # Parametry uczenia (LR, epoki, patience) są w config.yaml (training.finetune); LR wariantów z pretreningiem to najlepszy z wyników finetune.py (best_ft_lr).
 STOP_RULE = "val_loss"             # "val_loss" = early stopping + epoka z najniższym val loss; "fixed" = MAX_EPOCHS epok, ostatni model
-RUN_TAG = ""                       # etykieta dopisywana do katalogu wyników, np. "v2" -> ablation_runs_target_v2 ("" = bez etykiety)
+#RUN_TAG = ""                       # etykieta dopisywana do katalogu wyników, np. "v2" -> ablation_runs_target_v2 ("" = bez etykiety)
+RUN_TAG = "quick"
 BASELINE = "pretrained"
 
 VARIANTS = {
@@ -91,8 +93,7 @@ VARIANTS = {
     "pretrained_10pct": dict(init="pretrained", frac=0.10),
     "scratch_10pct":    dict(init="scratch", frac=0.10),
 }
-ACTIVE = ["pretrained", "scratch", "baseline_freq", "no_e3", "no_tgt", "no_e3_tgt",
-          "no_len_type", "no_span", "no_dropout", "no_augment", "pretrained_25pct", "scratch_25pct"]
+ACTIVE = list(VARIANTS)            # pełna ablacja: wszystkie warianty (15; baseline_freq liczy się raz, bez uczenia); skróć listę, żeby policzyć mniej
 
 TEST_GEN_SAMPLES = None            # ile przykładów testu do oceny (None = wszystkie)
 SAMPLE_PROMPTS = 100               # ile zapytań do próbkowania wielu linkerów (0 = pomiń)
