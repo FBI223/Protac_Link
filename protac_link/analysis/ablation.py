@@ -3,6 +3,9 @@ Ablacja fine-tuningu: ile daje pretraining, tokeny sterujące i dropout tokenów
 `python -m protac_link.analysis.ablation` (z korzenia projektu); ustawienia w sekcji USTAWIENIA poniżej. Korzysta z
 training/finetune.py (trening), training/generation.py (ocena), config.yaml, tokenizer_bpe i modeli z pretrained_models/.
 
+Oceny: (1) z pełnymi tokenami (zgodność z [L_n], [LINK_x], [SPAN_n]) oraz (2) BEZ wskazówek (test_auto_*: wszystkie tokeny neutralne;
+mierzy poprawność, składalność i trafienie w linker z bazy). Ocena (2) jest potrzebna, żeby uczciwie ocenić dropout tokenów (no_dropout).
+
 Warianty (słownik VARIANTS; aktywne wybierasz w ACTIVE):
   pretrained        baza odniesienia: start z pretrenowanego modelu, wszystkie tokeny sterujące
   scratch           ten sam model BEZ pretreningu (losowe wagi); własny LR i więcej epok, żeby porównanie było uczciwe
@@ -69,11 +72,11 @@ PATIENCE = ft.PATIENCE                           # epoki bez poprawy eval_loss, 
 MODE = "run"                       # "run" = licz brakujące przebiegi i zrób podsumowanie; "report" = tylko podsumowanie
 MODELS = ["bart"]                  # które modele z config.yaml (obecnie tylko BART)
 #SEEDS = [0, 1, 2]                  # ziarna (więcej = pewniejsze wnioski; min. 2, żeby policzyć odchylenie)
-SEEDS = [0]
+SEEDS = [0, 1, 2]                  # ziarna (więcej = pewniejsze wnioski; min. 2, żeby policzyć odchylenie)
 # Parametry uczenia (LR, epoki, patience) są w config.yaml (training.finetune); LR wariantów z pretreningiem to najlepszy z wyników finetune.py (best_ft_lr).
 STOP_RULE = "val_loss"             # "val_loss" = early stopping + epoka z najniższym val loss; "fixed" = MAX_EPOCHS epok, ostatni model
 #RUN_TAG = ""                       # etykieta dopisywana do katalogu wyników, np. "v2" -> ablation_runs_target_v2 ("" = bez etykiety)
-RUN_TAG = "quick"
+RUN_TAG = "full"
 BASELINE = "pretrained"
 
 VARIANTS = {
@@ -110,7 +113,10 @@ PER_EX_DIR = os.path.join(OUT_DIR, "per_example")
 
 FAMILY_RE = {"len": r"\[L_[A-Za-z0-9]+\]", "type": r"\[LINK_[A-Za-z]+\]", "span": r"\[SPAN_[A-Za-z0-9]+\]",
              "e3": r"\[E3_[A-Za-z0-9]+\]", "tgt": r"\[TGT_[A-Za-z_]+\]"}
-FLAG_KEYS = ("valid", "exact", "exact_any", "all_ok", "len_ok", "type_ok", "span_ok", "asm", "novel")
+AUTO_KEYS = ("auto_valid", "auto_exact", "auto_all_ok")        # ocena na wejściach BEZ wskazówek (wszystkie tokeny neutralne)
+FLAG_KEYS = ("valid", "exact", "exact_any", "all_ok", "len_ok", "type_ok", "span_ok", "asm", "novel") + AUTO_KEYS
+NEUTRAL = [(r"\[L_\d+\]", "[L_AUTO]"), (r"\[LINK_[A-Z]+\]", "[LINK_AUTO]"), (r"\[SPAN_\d+\]", "[SPAN_AUTO]"),
+           (r"\[E3_[A-Z0-9]+\]", "[E3_ANY]"), (r"\[TGT_[A-Z0-9_]+\]", "[TGT_ANY]")]
 
 
 # ----------------------------------------------------------------------
@@ -120,6 +126,13 @@ def strip_families(inp, families):
     for fam in families:
         inp = re.sub(FAMILY_RE[fam], "", inp)
     return " ".join(inp.split())
+
+
+def neutralize(inp):
+    """Wejście z WSZYSTKIMI tokenami sterującymi zastąpionymi neutralnymi ([L_AUTO], [LINK_AUTO], [SPAN_AUTO], [E3_ANY], [TGT_ANY])."""
+    for pattern, repl in NEUTRAL:
+        inp = re.sub(pattern, repl, inp)
+    return inp
 
 
 def undo_dropout(inp, row):
@@ -188,8 +201,9 @@ def summarize(flags):
     return {f"test_{k}": 100.0 * float(np.nanmean(v)) if np.isfinite(v).any() else float("nan") for k, v in flags.items()}
 
 
-def evaluate(model, tokenizer, prompt_rows, check_rows, add_eos, max_in, train_linkers):
-    """Ocena na teście: generacja zachłanna (flagi na przykład) + próbkowanie wielu linkerów na zapytanie."""
+def evaluate(model, tokenizer, prompt_rows, check_rows, add_eos, max_in, train_linkers, auto_rows=None):
+    """Ocena na teście: generacja zachłanna (flagi na przykład) + próbkowanie wielu linkerów na zapytanie.
+    auto_rows: te same przykłady z neutralnymi tokenami (neutralize) - ocena BEZ wskazówek (test_auto_*); pomijana, gdy None."""
     n_total = len(prompt_rows)
     prompts, keep = build_prompts(tokenizer, prompt_rows, add_eos, max_in)
     preds = [p[0] for p in generate(model, tokenizer, prompts, **ft.GEN_KW)]
@@ -202,6 +216,24 @@ def evaluate(model, tokenizer, prompt_rows, check_rows, add_eos, max_in, train_l
         set_flags(flags, i, checks[-1], tgt, pair_refs.get(pair_key(inp), ()))
     out = {**summarize(flags), "test_n": n_total, "test_dropped": n_total - len(keep), "test_exact_ceiling": 100.0 * ceiling}
     out.update({f"test_{k}": v for k, v in quality_means(checks).items()})     # SA, elastyczność, donory H, PAINS
+
+    if auto_rows is not None:
+        # Ocena bez wskazówek: model dostaje [L_AUTO] [LINK_AUTO] [SPAN_AUTO] [E3_ANY] [TGT_ANY] (warianty bez rodziny tokenów jej nie dostają).
+        # Nie ma warunków do sprawdzenia, więc mierzymy poprawność (valid + składalność) i trafienie w linker z bazy; porównuje to
+        # wariant z dropoutem tokenów z wariantem bez niego (no_dropout), czego ocena z pełnymi tokenami nie pokazuje.
+        for k in AUTO_KEYS:
+            flags[k][:] = 0
+        a_prompts, a_keep = build_prompts(tokenizer, auto_rows, add_eos, max_in)
+        a_preds = [p[0] for p in generate(model, tokenizer, a_prompts, **ft.GEN_KW)]
+        a_checks = []
+        for i, p in zip(a_keep, a_preds):
+            c = check_sample(check_rows[i][0], p, train_linkers)       # wejście z oryginalnymi tokenami; len/type/span nie są tu raportowane
+            a_checks.append(c)
+            flags["auto_valid"][i] = c["valid"]
+            flags["auto_all_ok"][i] = float(c["valid"] and c["asm"])
+            flags["auto_exact"][i] = float(c["canon"] is not None and c["canon"] == canon(check_rows[i][1]))
+        out.update(summarize({k: flags[k] for k in AUTO_KEYS}))
+        out["test_auto_novel"] = 100.0 * float(np.mean([c["novel"] for c in a_checks if c["valid"]] or [0.0]))
 
     if SAMPLE_PROMPTS > 0:
         # LOSOWA, stała dla wszystkich wariantów i ziaren próbka zapytań (wybierana po indeksie w teście, więc wariant z krótszymi
@@ -308,7 +340,9 @@ def run_one(run_cfg, variant, vcfg, seed, run_name, train_linkers):
         if TEST_GEN_SAMPLES:
             keep = random_subset(len(test_rows), TEST_GEN_SAMPLES)   # losowa próbka (stałe ziarno), nie pierwsze N wierszy
             test_rows, test_check = [test_rows[j] for j in keep], [test_check[j] for j in keep]
-        metrics, flags = evaluate(model, tokenizer, test_rows, test_check, add_eos, max_in, train_linkers)
+        fams = vcfg.get("strip", [])
+        auto_rows = [(strip_families(neutralize(i), fams), t) for i, t in test_check]   # oryginalne wejście testu, wszystkie tokeny neutralne
+        metrics, flags = evaluate(model, tokenizer, test_rows, test_check, add_eos, max_in, train_linkers, auto_rows)
         result = {"run": run_name, "model": model_type, "variant": variant, "seed": seed, "lr": lr,
                   "n_train": len(train_ds), "run_tag": RUN_TAG, **info, **metrics}
         np.savez_compressed(os.path.join(PER_EX_DIR, f"{run_name}.npz"), **flags)
@@ -350,7 +384,8 @@ LIMITATIONS = [
 ]
 REPORT_METRICS = [("val_eval_loss", "val loss", 3), ("test_valid", "valid %", 1), ("test_exact", "exact %", 1),
                   ("test_exact_any", "exact_any %", 1), ("test_len_ok", "len_ok %", 1), ("test_type_ok", "type_ok %", 1), ("test_span_ok", "span_ok %", 1),
-                  ("test_all_ok", "all_ok %", 1), ("test_novel", "novel %", 1), ("test_sa_mean", "SA", 2), ("test_pains", "PAINS %", 1), ("test_sample_all_ok", "sample_all_ok %", 1),
+                  ("test_all_ok", "all_ok %", 1), ("test_auto_all_ok", "AUTO valid+skład. %", 1), ("test_auto_exact", "AUTO exact %", 1),
+                  ("test_novel", "novel %", 1), ("test_sa_mean", "SA", 2), ("test_pains", "PAINS %", 1), ("test_sample_all_ok", "sample_all_ok %", 1),
                   ("test_sample_distinct_ok", "distinct_ok", 2), ("epochs_run", "epoki", 1)]
 
 
@@ -379,27 +414,31 @@ def report_model(model, d):
             # all_ok nie jest dla niego informatywne, dlatego wniosek o nim opieramy na exact
             verdict_key = "exact" if v == "baseline_freq" else "all_ok"
             cells = [v]
-            for key in ("all_ok", "exact", "valid"):
+            for key in ("all_ok", "exact", "valid", "auto_exact"):
                 a, b = per_example(d, v, key), per_example(d, BASELINE, key)
                 if v == "baseline_freq" and key == "all_ok":      # spełnione z konstrukcji: różnica nic nie mówi
                     cells.append("n/d (z konstrukcji)")
                     continue
-                if a is None or b is None:
+                if a is None or b is None or not np.isfinite(a).any() or not np.isfinite(b).any():     # brak oceny AUTO (np. baseline_freq)
                     cells.append("-")
                     continue
                 mean, lo, hi, p = paired_bootstrap(a, b, BOOTSTRAP)
                 cells.append(f"{mean:+.1f} [{lo:+.1f}; {hi:+.1f}] " + (f"p<{1 / BOOTSTRAP:.4f}" if p < 1 / BOOTSTRAP else f"p={p:.3f}"))
-                if key == verdict_key:
+                if key in (verdict_key, "auto_exact"):
                     verdict = ("istotnie " + ("LEPSZY" if mean > 0 else "GORSZY") + " od bazy") if np.isfinite(p) and p < 0.05 \
                         else "nie różni się istotnie od bazy"
-                    conclusions.append(f"- {model}: wariant **{v}** {verdict} pod względem {verdict_key} "
+                    where = "(wejście BEZ wskazówek, tokeny neutralne) " if key == "auto_exact" else ""
+                    conclusions.append(f"- {model}: wariant **{v}** {verdict} pod względem {key} {where}"
                                        f"({mean:+.1f} pp, 95% CI [{lo:+.1f}; {hi:+.1f}], p={p:.3f}).")
             diff_rows.append(cells)
         text += [f"### Różnice względem `{BASELINE}` (punkty procentowe, 95% CI, sparowany bootstrap)", "",
-                 md_table(["wariant", "all_ok", "exact", "valid"], diff_rows), "",
+                 md_table(["wariant", "all_ok", "exact", "valid", "AUTO exact"], diff_rows), "",
                  "> Przedziały ufności (bootstrap po przykładach testowych) uwzględniają tylko zmienność przykładów testu, "
                  "**nie** zmienność ziaren (inicjalizacji i kolejności danych). Przy kilku ziarnach oceniaj różnicę razem z "
                  "odchyleniem standardowym z tabeli powyżej.",
+                 ">",
+                 "> `AUTO exact` = trafienie w linker z bazy, gdy wszystkie tokeny sterujące są neutralne ([L_AUTO] itd.); tylko ta ocena pokazuje "
+                 "wartość dropoutu tokenów, bo test z pełnymi tokenami go nie sprawdza.",
                  ">",
                  "> `baseline_freq` (bez uczenia) wybiera najczęstszy linker z train o zadanej długości, typie i rozpiętości, więc spełnia "
                  "`len_ok`, `type_ok` i `span_ok` z konstrukcji; dlatego jest oceniany po `exact`, a nie po `all_ok`.", ""]

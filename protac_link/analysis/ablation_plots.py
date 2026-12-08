@@ -35,7 +35,7 @@ from protac_link.common.config import abspath  # noqa: E402
 # ----------------------------------------------------------------------
 # USTAWIENIA
 # ----------------------------------------------------------------------
-RUN_TAG = "quick"                  # etykieta przebiegu jak w ablation.py (np. "v2"); "" = wyniki bez etykiety
+RUN_TAG = "full"                  # etykieta przebiegu jak w ablation.py (np. "v2"); "" = wyniki bez etykiety
 _TAG = f"_{RUN_TAG}" if RUN_TAG else ""
 # Katalogi wyników (istniejące są używane); wzór nazwy ten sam co w ablation.py: ablation_runs[_<split>][_<RUN_TAG>]
 SPLIT_DIRS = {"pair": abspath(f"ablation_runs{_TAG}"), "target": abspath(f"ablation_runs_target{_TAG}")}

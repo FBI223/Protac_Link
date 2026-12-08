@@ -23,6 +23,9 @@ Skrypty pomocnicze do oceny wyników; żaden nie jest potrzebny do samego trenin
 - LR wariantów z pretreningiem jest brany automatycznie z wyników `finetune.py` (przebieg z najniższym `val_eval_loss`; bez wyników skrypt
   przerywa z komunikatem). Żeby wymusić wartość, zostaw w `training.finetune.learning_rates` (config.yaml) tylko ją (wyniki innych LR z katalogu są wtedy ignorowane). LR bez pretreningu to
   `training.finetune.scratch_learning_rate`.
+- Ocena BEZ wskazówek (`test_auto_valid`, `test_auto_all_ok`, `test_auto_exact`, `test_auto_novel`): te same przykłady testu z wszystkimi tokenami neutralnymi
+  (`[L_AUTO]`, `[LINK_AUTO]`, `[SPAN_AUTO]`, `[E3_ANY]`, `[TGT_ANY]`). Dzięki niej widać, ile daje dropout tokenów (`no_dropout` nigdy nie widział tokenów neutralnych).
+  Ustawienia domyślne to 3 ziarna i `RUN_TAG = "full"` (wyniki w `ablation_runs_target_full`; stary `quick` zostaje jako archiwum bez oceny AUTO).
 - Nowe warianty: `no_span` (bez `[SPAN_n]`) i `no_augment` (bez augmentacji SMILES warheadu/E3 w treningu); `no_cond` usuwa też `[SPAN_n]`.
   Zgodność z `[SPAN_n]` to flaga `span_ok` (wchodzi do `all_ok`); raport ma też SA score i odsetek PAINS. `baseline_freq` wybiera linker o zadanej długości, typie i rozpiętości.
 - Szybki test: `STOP_RULE="fixed"`, `MAX_EPOCHS=8`, `RUN_TAG="v2"`, `ACTIVE=["pretrained","no_e3_tgt","no_dropout"]` (+ `baseline_freq`).
