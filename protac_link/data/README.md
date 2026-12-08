@@ -4,7 +4,7 @@ Zamienia surowe bazy i ChEMBL na pliki, na których uczą się modele. Kolejnoś
 
 | # | Skrypt (`python -m protac_link.data.<nazwa>`) | Wejście | Wyjście |
 |---|---|---|---|
-| 1 | `convert_databases` (tylko Linux/WSL; opcje `--limit N`, `--procs N`) | `DATASETS/PROTAC_DB`, `PROTACPEDIA`, `TPDDB`, `TACK` | `DATASETS/unified/<baza>.csv` + raport pokrycia |
+| 1 | `convert_databases` (tylko Linux/WSL; opcje `--limit N`, `--procs N`, `--only <baza>`) | `DATASETS/PROTAC_DB`, `PROTACPEDIA`, `TPDDB`, `TACK`, `PROTAC_PATENTDB` | `DATASETS/unified/<baza>.csv` + raport pokrycia (`--only patents` przelicza tylko patenty, resztę zostawia) |
 | 2 | `data_prep` (ok. 20 min, raz; opcja `--exclude`: none, exact lub like) | `DATASETS/chembl_37_chemreps.txt.gz`, `unified/` | `DATASETS/pretraining_dataset.csv` (`input`, `target`) |
 | 3 | `prepare_finetune_data` | `DATASETS/unified/*.csv` | `finetune_dataset_1d.csv`, `_train/_val/_test.csv`, `_split.txt` |
 | – | `protac_w_pretrainingu` (opcje `--scan-pretrain`, `--max-rows N`, `--procs N`) | `finetune_dataset_1d.csv`, ChEMBL, opcjonalnie `pretraining_dataset.csv` | `DATASETS/stats/protac_w_pretrainingu*.csv`, `chembl_id_do_wykluczenia.txt` |
@@ -29,6 +29,15 @@ Zamienia surowe bazy i ChEMBL na pliki, na których uczą się modele. Kolejnoś
   `data.finetune_conditioning.use_e3_token` / `use_target_token` (domyślnie wyłączone: ablacja nie wykazała ich wpływu, a pretraining ich nie zna, więc
   usunięcie nie wymaga nowego pretreningu ani tokenizera). Dropout tokenów w train: `token_dropout_all` (wszystkie tokeny neutralne naraz, domyślnie 0,25) i
   `token_dropout` (każdy token osobno, 0,1); val i test mają pełne tokeny. Samo niezależne losowanie dawało wejście bez żadnej wskazówki w ok. 0,1% przykładów.
+- **Patenty w fine-tuningu** (`data.patents` w `config.yaml`, `add_patent_rows` w `prepare_finetune_data.py`). `convert_databases --only patents` rozkłada związki z `PROTAC_PATENTDB`
+  (sole i rozpuszczalniki obcinane do największego fragmentu; nazwy celów z patentów dopasowane do UniProt przez nazwy celów z baz; linker musi być w bibliotece PROTAC-DB, więc patenty
+  nie dodają nowych linkerów, tylko nowe pary warhead+E3 i nowe cele). Potem `prepare_finetune_data` dopisuje je **wyłącznie do train, po ustaleniu splitu na bazach**, więc val i test
+  są dokładnie takie same jak bez patentów (sprawdzone na plikach). Wiersz patentowy odpada, gdy: nie ma celu dopasowanego do UniProt (`require_target`), jego cel jest w grupie celów
+  val/test (grupy liczone na sumie baz i patentów), jego warhead ma Tanimoto >= `max_sim_to_eval` (0,7) do warheadu z val/test, jest duplikatem PROTAC-a z baz albo przekracza `max_per_pair`
+  (10) wierszy dla tej samej pary warhead+E3. Zmierzone: z 63 tys. wierszy patentów rozkłada się 50 tys. (89%), po deduplikacji z bazami 41 tys., z celem dopasowanym do UniProt 34,6 tys.,
+  spoza celów val/test 24,3 tys., po filtrze podobieństwa 23,4 tys., po limicie pary **22,5 tys. wierszy dopisanych do train** (275 patentów, 64 cele): train rośnie z 20,7 do 43,2 tys. (patenty to ok. 52%),
+  a val i test zostają bez zmian. Skutki uboczne: odsetek linkerów testu obecnych w train rośnie z 83% do 86% (patenty używają tej samej biblioteki linkerów), a przeciek po podobieństwie warheadów
+  zostaje na poziomie sprzed patentów (15% testu z Tanimoto >= 0,7). Patenty to serie SAR, więc model może się dopasować do ich domeny: porównaj wynik z patentami i bez (`data.patents.enabled`). Wyłączenie: `data.patents.enabled: false`. Patentów NIE dodajemy do pretreningu: analogi testowych warheadów podałyby odpowiedź.
 - `dataset_stats.py` – statystyki datasetów: źródła i nakładanie się baz, rozmiary splitów, przecieki (te same linkery, warheady, cele w train i test),
   kategorie tokenów, rozkład długości i typu linkera, porównanie z pretrainingiem (odległość TV). Tabele są też używane przez
   `visualization/dataset_plots.py`.

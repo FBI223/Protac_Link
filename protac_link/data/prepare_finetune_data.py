@@ -20,7 +20,7 @@ from rdkit.Chem.Scaffolds import MurckoScaffold
 
 from protac_link.common.chem import mol_or_none, n_dummies, no_stereo, strip_dummies
 from protac_link.common.config import abspath, load_config
-from protac_link.analysis.honest_eval import leakage_lines, leakage_stats
+from protac_link.analysis.honest_eval import leakage_lines, leakage_stats, max_similarity
 from protac_link.common.protac_format import build_input, e3_class, linker_span, linker_type, target_class
 
 # Strategie splitu: klucz = kolumna grupująca (grupa trafia w całości do jednego zbioru)
@@ -62,6 +62,17 @@ def clean_text(value, upper=False):
     return value.strip().upper() if upper else value.strip().lower()
 
 
+def target_tokens(uniprot, name):
+    """Wierzchołki celu jednego wiersza: składniki UniProt ("U:P10275") i nazwy ("N:smarca2"); lista pusta, gdy wiersz nie ma celu."""
+    def tokens(value, prefix, lower=False):
+        if not isinstance(value, str):
+            return []
+        parts = re.split(r"[/;,\s]+", value.strip())
+        return [prefix + (p.lower() if lower else re.sub(r"-\d+$", "", p.upper())) for p in parts if p and p.upper() != "NAN"]
+
+    return tokens(uniprot, "U:") + tokens(name, "N:", lower=True)
+
+
 def target_groups(uniprot, name):
     """
     Grupa celu dla każdego wiersza: składowa połączona grafu białek. Jeden wpis bywa listą białek ("P10275/P10275",
@@ -79,13 +90,7 @@ def target_groups(uniprot, name):
             x = parent[x]
         return x
 
-    def tokens(value, prefix, lower=False):
-        if not isinstance(value, str):
-            return []
-        parts = re.split(r"[/;,\s]+", value.strip())
-        return [prefix + (p.lower() if lower else re.sub(r"-\d+$", "", p.upper())) for p in parts if p and p.upper() != "NAN"]
-
-    per_row = [tokens(u, "U:") + tokens(n, "N:", lower=True) for u, n in zip(uniprot, name)]
+    per_row = [target_tokens(u, n) for u, n in zip(uniprot, name)]
     for toks in per_row:
         for t in toks[1:]:                       # łączymy wszystkie wierzchołki z jednego wiersza
             ra, rb = find(toks[0]), find(t)
@@ -229,9 +234,11 @@ def _search_assignment(groups, eligible, df, balance_cols, val_target, test_targ
 # ----------------------------------------------------------------------
 # Wczytanie i czyszczenie baz
 # ----------------------------------------------------------------------
-def load_rows(files, min_l, max_l):
-    """Wiersze (słowniki) ze wszystkich baz, po filtrach i deduplikacji po PROTAC-u (bez stereo)."""
-    rows, seen = [], set()
+def load_rows(files, min_l, max_l, seen=None):
+    """Wiersze (słowniki) ze wszystkich baz, po filtrach i deduplikacji po PROTAC-u (bez stereo).
+    seen: zbiór już znanych PROTAC-ów (klucze no_stereo); wiersze, które w nim są, uznajemy za duplikaty (używa tego add_patent_rows)."""
+    rows = []
+    seen = set() if seen is None else seen
     for path in files:
         print(f"\nPrzetwarzanie bazy: {path}")
         if not os.path.exists(path):
@@ -284,7 +291,7 @@ def load_rows(files, min_l, max_l):
                 "key_warhead": no_stereo(w_m), "key_linker": no_stereo(l_mol),
                 "key_pair": no_stereo(w_m) + "|" + no_stereo(e_m),
                 "key_warhead_scaffold": warhead_scaffold(w_m, no_stereo(w_m)),
-                "key_e3": e3_cls,
+                "key_e3": e3_cls, "patent": getattr(r, "patent", None),
             })
             stats["przyjęte"] += 1
         print(" -> " + ", ".join(f"{k}: {v}" for k, v in stats.items()))
@@ -309,6 +316,65 @@ def merge_rare_categories(final, min_count):
         final.loc[final[col].isin(rare), col] = fallback
         if rare:
             print(f"rzadsze niż {min_count}: {col} {rare} -> {fallback}")
+
+
+def add_patent_rows(final, pcfg, min_l, max_l, seed):
+    """
+    Dokłada patenty (DATASETS/unified/patents.csv, po convert_databases --only patents) WYŁĄCZNIE do train, PO ustaleniu splitu na bazach.
+    Dzięki temu val i test są dokładnie takie same jak bez patentów, a patenty nie mogą ich zanieczyścić. Wiersz patentowy odpada, gdy:
+      - nie ma celu dopasowanego do UniProt (require_target; to jest „pewność high": cel, warhead, E3 i linker rozpoznane),
+      - jego cel należy do grupy celów obecnej w val/test (grupy liczone na sumie baz i patentów; patrz target_groups),
+      - jego warhead jest podobny (Tanimoto >= max_sim_to_eval) do któregokolwiek warheadu z val/test (analogi testowych serii
+        w patentach są często pod innym zapisem celu),
+      - to duplikat PROTAC-a z baz albo ponad limit max_per_pair wierszy dla tej samej pary (warhead, E3) (patenty to długie serie SAR).
+    Zwraca (final z dopisanymi wierszami, słownik statystyk).
+    """
+    path = abspath(pcfg.get("file", "DATASETS/unified/patents.csv"))
+    if not os.path.exists(path):
+        print(f"\n[patenty] brak pliku {path}: najpierw `python -m protac_link.data.convert_databases --only patents`. Pomijam.")
+        return final, {}
+    seen = {no_stereo(m) for m in (mol_or_none(s) for s in final["protac_smiles"]) if m is not None}
+    rows = load_rows([path], min_l, max_l, seen=seen)
+    if not rows:
+        return final, {}
+    p = pd.DataFrame(rows)
+    stats = {"po filtrach SMILES, dlugosci i duplikatach": len(p)}
+
+    if pcfg.get("require_target", True):
+        p = p[p["target_uniprot"].notna()]
+    stats["z celem dopasowanym do UniProt"] = len(p)
+
+    # Wiersz patentowy odpada, jeśli ma choć jeden wierzchołek celu (UniProt lub nazwa) występujący w val/test. Grupy val/test to składowe
+    # liczone na samych bazach, więc wystarczy sprawdzać bezpośrednio wspólne wierzchołki; łączenie przez inne patenty zablokowałoby zbyt
+    # wiele (jeden patent z celem „A/B" zlałby grupy w jedną ogromną składową).
+    ev = final[final["split"].isin(["val", "test"])]
+    eval_tokens = {t for u, n in zip(ev["target_uniprot"], ev["target_name"]) for t in target_tokens(u, n)}
+    p = p[[not (set(target_tokens(u, n)) & eval_tokens) for u, n in zip(p["target_uniprot"], p["target_name"])]]
+    stats["cel spoza val/test (brak wspolnego bialka ani nazwy)"] = len(p)
+
+    thr = float(pcfg.get("max_sim_to_eval", 0.7))
+    if thr and len(p):
+        eval_w = final.loc[final["split"].isin(["val", "test"]), "warhead"].tolist()
+        sim = max_similarity(eval_w, p["warhead"].tolist())
+        p = p[~(sim >= thr)]
+    stats[f"warhead niepodobny do val/test (Tanimoto < {thr})"] = len(p)
+
+    cap = int(pcfg.get("max_per_pair", 0) or 0)
+    if cap and len(p):
+        p = p.sample(frac=1.0, random_state=seed).groupby("key_pair", sort=False).head(cap)
+        p = p.loc[sorted(p.index)]
+    stats[f"po limicie {cap} wierszy na pare (warhead, E3)"] = len(p)
+
+    p = p.copy()
+    p["split"] = "train"
+    p["key_target"] = "patent|" + p["key_warhead_scaffold"]
+    for col, fallback in (("linker_type", "AUTO"), ("e3_class", "OTHER"), ("warhead_type", "OTHER")):    # kategorie rzadkie w bazach już zastąpiono
+        p.loc[~p[col].isin(set(final[col])), col] = fallback
+    print("\n--- Patenty (tylko train) ---")
+    for k, v in stats.items():
+        print(f"  {k}: {v}")
+    print(f"  dopisano do train: {len(p)} wierszy (patentów: {p['patent'].nunique()}, celów: {p['target_uniprot'].nunique()})")
+    return pd.concat([final, p], ignore_index=True), stats
 
 
 def build_inputs(final, p_drop, seed, p_all=0.0, use_e3=False, use_tgt=False):
@@ -415,6 +481,9 @@ def main():
             print(f"\n!!! UWAGA: zbiór {name} ma tylko {got} wierszy (cel ok. {want:.0f}). Grupy dla strategii '{strategy}' "
                   f"są za duże lub za nieliczne. Zmniejsz val/test_fraction, wybierz inną strategię albo wskaż grupy "
                   f"jawnie (finetune_split.{name}_groups).")
+    pcfg = d.get("patents", {})
+    if pcfg.get("enabled", False):      # patenty tylko do train, po ustaleniu splitu (val i test zostają takie same jak bez patentów)
+        final, _ = add_patent_rows(final, pcfg, d.get("min_linker_atoms", 4), d.get("max_linker_atoms", 30), seed)
     final["input"] = build_inputs(final, p_drop, seed, p_all, bool(cond.get("use_e3_token", False)),
                                  bool(cond.get("use_target_token", False)))           # składamy wejście modelu (tokeny + warhead <SEP> E3)
 

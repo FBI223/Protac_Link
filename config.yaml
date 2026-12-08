@@ -42,6 +42,16 @@ data:
     - "DATASETS/unified/tack.csv"
   output_file: "DATASETS/finetune_dataset_1d.csv"   # całość z kolumną split; obok powstają _train.csv, _val.csv, _test.csv
 
+  # Patenty (PROTAC_PATENTDB): dodatkowe przykłady WYŁĄCZNIE do train fine-tuningu. Najpierw: python -m protac_link.data.convert_databases --only patents.
+  # Split val/test jest ustalany na samych bazach, więc val i test są takie same jak bez patentów; wiersze patentowe, które mogłyby je zanieczyścić, odpadają.
+  # NIE dodawać patentów do pretreningu: analogi testowych warheadów zanieczyściłyby ocenę.
+  patents:
+    enabled: true
+    file: "DATASETS/unified/patents.csv"
+    require_target: true        # tylko wiersze z celem dopasowanym do UniProt (pewność high); bez celu nie da się sprawdzić przecieku celu
+    max_sim_to_eval: 0.7        # odrzuć wiersz, którego warhead ma Tanimoto >= tyle do któregokolwiek warheadu z val/test (0 = bez tego filtra)
+    max_per_pair: 10            # maks. wierszy patentowych na parę (warhead, E3): patenty to długie serie SAR (0 = bez limitu)
+
   finetune_split:
     # CHEMICZNY:   pair (nowe pary warhead+E3) | linker (nowe linkery) | warhead | warhead_scaffold (nowe rusztowania)
     # BIOLOGICZNY: target (nowe białka docelowe) | e3 (nowa klasa ligazy, np. test_groups: ["VHL"])

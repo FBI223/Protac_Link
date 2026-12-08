@@ -57,7 +57,7 @@ VAL_GEN_SAMPLES = 1000         # ile przykładów walidacji do oceny generacji (
 TEST_GEN_SAMPLES = None        # ile przykładów testu do oceny generacji (None = wszystkie)
 TOPK_BEAMS = 5                 # beam search: top-k odtworzenia (tylko na teście; 1 = pomiń)
 HONEST_EVAL = True             # uczciwa ocena na teście: AUTO (bez podpowiedzi, wynik główny), PRED, baseline'y, exact na nowych linkerach
-PRED_HINTS = True              # tryb PRED: podpowiedzi przewidziane z warheadu i E3 (las losowy uczony na train)
+PRED_HINTS = False             # tryb PRED (podpowiedzi przewidziane z warheadu i E3, las losowy): domyślnie WYŁĄCZONY, bo wyszedł gorzej niż AUTO (2,3% wobec 3,7%)
 AUTO_BEAMS = 10                # propozycji beam search w trybie AUTO: top-3/5/10, wiarygodność i różnorodność propozycji (1 = pomiń; wolniejsze przy większej wartości)
 SAMPLE_PROMPTS = 200           # ile zapytań z testu do próbkowania wielu linkerów (0 = pomiń)
 SAMPLES_PER_PROMPT = 10        # ile linkerów próbkować na jedno zapytanie
@@ -158,8 +158,7 @@ def build_report():
     df.to_csv(os.path.join(OUT_DIR, "summary.csv"), index=False)
     main_cols = ["run", "lr", "best_epoch", "train_min", "val_eval_loss", "test_auto_exact", "test_auto_top5", "test_auto_exact_novel",
                  "test_auto_valid", "test_auto_all_ok", "test_pred_exact", "test_pred_exact_novel"]
-    cols = ["run", "lr", "best_epoch", "train_min", "val_eval_loss", "val_valid", "val_exact", "val_len_ok",
-            "val_type_ok", "val_span_ok", "val_novel", "test_valid", "test_exact", "test_exact_novel", "test_exact_any", "test_exact_ceiling", "test_top5",
+    cols = ["run", "test_valid", "test_exact", "test_exact_novel", "test_exact_any", "test_exact_ceiling", "test_top5",
             "test_top5_any", "test_len_ok", "test_type_ok", "test_span_ok",
             "test_all_ok", "test_sample_all_ok", "test_sample_unique", "test_sample_novel", "test_sample_distinct_ok"]
     quality = ["run", "test_sa_mean", "test_ref_sa_mean", "test_rot_ratio_mean", "test_ref_rot_ratio_mean", "test_hbd_mean",
@@ -168,7 +167,7 @@ def build_report():
     text = ["# Fine-tuning - podsumowanie", "",
             "Sortowanie po val_eval_loss (wybór modelu po walidacji; test tylko do raportu).", ""]
     if "test_auto_exact" in df.columns:
-        text += ["## 1. Wynik główny: AUTO (bez podpowiedzi) i PRED (podpowiedzi przewidziane z warheadu i E3)", "",
+        text += ["## 1. Wynik główny: AUTO (bez podpowiedzi)" + (" i PRED (podpowiedzi przewidziane z warheadu i E3)" if "test_pred_exact" in df.columns else ""), "",
                  "*auto_exact* / *auto_top5*: trafienie w linker z bazy, gdy model dostaje tylko warhead i E3 (wszystkie tokeny sterujące neutralne). "
                  "*_exact_novel*: to samo tylko na przykładach, których linkera nie ma w train (czyli prawdziwa generacja, a nie wybór z biblioteki). "
                  "*pred_*: tokeny [L_n] [LINK_x] [SPAN_n] przewidziane klasyfikatorem uczonym na train.", "",

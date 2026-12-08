@@ -18,8 +18,10 @@ from collections import Counter
 from multiprocessing import Pool
 
 import pandas as pd
+from rdkit import Chem
 from tqdm import tqdm
 
+from protac_link.common.chem import largest_fragment, mol_or_none
 from protac_link.common.config import abspath, load_config
 from protac_link.data.decompose import Decomposer
 
@@ -63,6 +65,12 @@ def _work(smiles):
 # ----------------------------------------------------------------------
 # Wczytanie baz
 # ----------------------------------------------------------------------
+def _main_fragment(smiles):
+    """SMILES bez soli i rozpuszczalników (największy fragment); gdy się nie da sparsować, zostaje bez zmian."""
+    mol = mol_or_none(smiles)
+    return Chem.MolToSmiles(largest_fragment(mol)) if mol is not None else smiles
+
+
 def _uni_list(x):
     """Lista UniProt z pola (może być 'Q9H8M2, Q9NPI1' albo 'P10275-3'); izoformy obcinamy."""
     if not isinstance(x, str):
@@ -84,12 +92,18 @@ def load_sources(root):
                   ("SMILES", "Target Symbol", "Target ID", "Ligase")),
         "protacpedia": (os.path.join(root, "PROTACPEDIA", "protacdb_20220210.csv"), pd.read_csv,
                         ("PROTAC SMILES", None, "Target", "E3 Ligase")),     # 'Target' to tu UniProt
+        # patenty: tylko SMILES, nazwa celu (symbol genu / rodzina) i numer patentu; UniProt dopasowujemy z nazw celów z pozostałych baz
+        "patents": (os.path.join(root, "PROTAC_PATENTDB", "PROTAC_Patent_Compounds.xlsx"),
+                    lambda p: pd.read_excel(p, usecols=["SMILES", "Target", "Patent Number"]),
+                    ("SMILES", "Target", None, None)),
     }
-    raw = {}                                     # baza -> (SMILES, nazwa, UniProt, ligaza); brakujące bazy pomijamy
+    raw, extra = {}, {}                          # baza -> (SMILES, nazwa, UniProt, ligaza); brakujące bazy pomijamy
     for key, (path, read, cols) in readers.items():
         if os.path.exists(path):
             d = read(path)
             raw[key] = tuple(d[c] if c else None for c in cols)
+            if key == "patents":
+                extra[key] = {"patent": d["Patent Number"]}
 
     names = {}                                   # słownik UniProt -> nazwa (pierwszeństwo: PROTAC-DB, TACK, TPDDB)
     for key in ("protac_db", "tack", "tpddb"):
@@ -100,14 +114,41 @@ def load_sources(root):
                 if u and isinstance(n, str) and u not in names:
                     names[u] = n
 
+    # słownik odwrotny nazwa -> UniProt (nazwy z baz z UniProt; klucz bez znaków specjalnych, np. "BCL-2" i "bcl2" to to samo)
+    name2uni = {}
+    for key in ("protac_db", "tack", "tpddb"):
+        if key in raw:
+            _, nm, uni, _ = raw[key]
+            for n, u in zip(nm, uni):
+                u = next(iter(_uni_list(u)), None)
+                for token in _name_tokens(n):
+                    if u and token not in name2uni:
+                        name2uni[token] = u
+
     out = {}
     for key, (smi, nm, uni, e3) in raw.items():
-        ids = uni.map(_uni_list)                 # lista identyfikatorów UniProt dla każdego wiersza
+        if uni is not None:
+            ids = uni.map(_uni_list)             # lista identyfikatorów UniProt dla każdego wiersza
+        else:                                    # baza bez UniProt (patenty): dopasowanie z nazw celów; brak dopasowania = pusta lista
+            ids = nm.map(lambda n: list(dict.fromkeys(name2uni[t] for t in _name_tokens(n) if t in name2uni)))
         # Gdy baza nie podaje nazwy celu (PROTACpedia), składamy ją ze słownika UniProt -> nazwa (albo zostaje sam UniProt)
         name = nm if nm is not None else ids.map(lambda l: "; ".join(names.get(u, u) for u in l) if l else None)
-        out[key] = pd.DataFrame({"protac_smiles": smi, "target_name": name,
-                                 "target_uniprot": ids.map(lambda l: l[0] if l else None), "e3_ligase": e3})
+        # target_uniprot: pierwszy UniProt (reszta w target_name). Dla patentów wpisujemy WSZYSTKIE dopasowane ("P1/P2"):
+        # prepare_finetune_data łączy je w jedną grupę celu, więc cel wieloraki nie trafia do kilku zbiorów naraz
+        uni_col = ids.map(lambda l: ("/".join(l) if key == "patents" else l[0]) if l else None)
+        df = pd.DataFrame({"protac_smiles": smi, "target_name": name, "target_uniprot": uni_col, "e3_ligase": e3})
+        for col, series in extra.get(key, {}).items():
+            df[col] = series
+        out[key] = df
     return out
+
+
+def _name_tokens(name):
+    """Nazwa celu -> znormalizowane człony (małe litery, bez znaków specjalnych): "SMARCA2/SMARCA4" -> ["smarca2", "smarca4"]."""
+    if not isinstance(name, str):
+        return []
+    parts = re.split(r"[/;,]+", name)
+    return [t for t in (re.sub(r"[^a-z0-9]", "", p.lower()) for p in parts) if t]
 
 
 # ----------------------------------------------------------------------
@@ -115,6 +156,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=0, help="test: tylko tyle PROTAC-ów z każdej bazy")
     ap.add_argument("--procs", type=int, default=0, help="liczba procesów (domyślnie data.num_proc z config.yaml)")
+    ap.add_argument("--only", nargs="+", help="tylko te bazy (np. --only patents); pozostałe pliki w unified/ zostają bez zmian")
     a = ap.parse_args()
 
     cfg = load_config()["data"]
@@ -126,14 +168,18 @@ def main():
     procs = a.procs or cfg.get("num_proc") or max(1, (os.cpu_count() or 2) - 2)
 
     sources = load_sources(root)
+    if a.only:
+        sources = {k: v for k, v in sources.items() if k in a.only}
     if not sources:
-        raise SystemExit(f"Nie znaleziono baz w {root}.")
+        raise SystemExit(f"Nie znaleziono baz w {root} (wybrane: {a.only or 'wszystkie'}).")
     # Każdy proces roboczy ładuje biblioteki raz (_init); potem dostaje pojedyncze SMILES-y do rozkładu (_work)
     with Pool(procs, initializer=_init, initargs=(lib,)) as pool:
         for name, df in sources.items():
             # Czyszczenie: usuwamy puste i zduplikowane wiersze (ten sam PROTAC + ten sam cel)
             df = df.dropna(subset=["protac_smiles"]).copy()
             df["protac_smiles"] = df["protac_smiles"].astype(str).str.strip()
+            if name == "patents":      # patenty podają sole i rozpuszczalniki (np. ".O=C(O)C(F)(F)F"): zostaje największy fragment, żeby duplikaty były wykrywalne
+                df["protac_smiles"] = df["protac_smiles"].map(_main_fragment)
             df = df.drop_duplicates(["protac_smiles", "target_uniprot"]).reset_index(drop=True)
             if a.limit:
                 df = df.sample(min(a.limit, len(df)), random_state=0).reset_index(drop=True)
@@ -148,9 +194,12 @@ def main():
                 out, reason = res[r.protac_smiles]
                 why_count[reason] += 1
                 if out is not None:
-                    rows.append({"protac_smiles": r.protac_smiles, "warhead_smiles": out[0], "e3_smiles": out[1],
-                                 "linker_smiles": out[2], "target_name": r.target_name,
-                                 "target_uniprot": r.target_uniprot, "e3_ligase": r.e3_ligase, "source": name})
+                    row = {"protac_smiles": r.protac_smiles, "warhead_smiles": out[0], "e3_smiles": out[1],
+                           "linker_smiles": out[2], "target_name": r.target_name,
+                           "target_uniprot": r.target_uniprot, "e3_ligase": r.e3_ligase, "source": name}
+                    if "patent" in df.columns:
+                        row["patent"] = r.patent
+                    rows.append(row)
             pd.DataFrame(rows).to_csv(os.path.join(out_dir, f"{name}.csv"), index=False)
             ok = why_count.get("ok", 0)
             print(f"[{name}] rozłożono {ok}/{len(df)} ({ok / max(len(df), 1):.0%}) -> {out_dir}/{name}.csv")

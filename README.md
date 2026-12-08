@@ -220,10 +220,12 @@ parametry uczenia tylko w `training.finetune`/`training.pretraining`. Żeby mie�
   Dla `baseline_freq` werdykt opiera się na `exact`, bo `len_ok`/`type_ok` spełnia z konstrukcji. Przedziały ufności nie
   uwzględniają zmienności między ziarnami. Wersja z `STOP_RULE="fixed"` nie była jeszcze uruchomiona na pełnych danych. Reguły `val_loss` i `fixed`
   różnią się też harmonogramem LR (stały z rozgrzewką vs cosine). LR wariantów z pretreningiem ablacja bierze sama z wyników `finetune`.
-- **Patenty (`DATASETS/PROTAC_PATENTDB`, ok. 56 tys. struktur, bez aktywności) są nieużywane.** Nie dodawaj ich do pretreningu: analogi testowych warheadów razem z ich
-  prawdziwymi linkerami podałyby odpowiedź (przeciek). Bezpieczniej dołożyć je do fine-tuningu PRZED splitem: rozciąć (tylko pewność `high`), nadać grupy (cel po
-  mapowaniu nazwy na UniProt, a bez celu rusztowanie warheadu), usunąć duplikaty par i podzielić razem z resztą, żeby grupy testu nie trafiły do train. To największe
-  możliwe powiększenie danych (obecnie ok. 26 tys. wierszy).
+- **Patenty (`DATASETS/PROTAC_PATENTDB`, ok. 63 tys. wierszy, bez aktywności) trafiają tylko do train fine-tuningu** (`data.patents` w `config.yaml`). Nie ma ich w pretreningu:
+  analogi testowych warheadów razem z ich prawdziwymi linkerami podałyby odpowiedź (przeciek). Split val/test jest ustalany na samych bazach, więc val i test są takie same
+  jak bez patentów (sprawdzone na plikach); patenty dopisuje się potem do train i odpadają te, które mogłyby je zanieczyścić (cel z grupy val/test, warhead z Tanimoto >= 0,7
+  do warheadu z val/test, duplikat, brak celu dopasowanego do UniProt, limit 10 wierszy na parę warhead+E3). Rozkład musi używać biblioteki linkerów PROTAC-DB, więc patenty
+  dodają nowe pary warhead+E3 i cele, ale **nie nowe linkery**. Szczegóły i liczby: `protac_link/data/README.md`. Jeśli wynik na teście po dodaniu patentów spadnie, patenty
+  można wyłączyć (`data.patents.enabled: false`) bez zmiany reszty.
 - **Linkery dominujące w train** (propyl, piperydyna itd.) zawyżają exact i uczą powtarzania; rozważ ograniczenie liczby wystąpień jednego linkera lub ważenie próbek.
 - **Podpowiedzi przewidywane (PRED) są słabe** (zob. „Ewaluacja”); poprawa klasyfikatora podpowiedzi albo retrieval (podanie modelowi linkerów z podobnych warheadów z train) to kolejne kroki.
 - Przebudowanie tokenizera (`build_tokenizers`) zmienia identyfikatory tokenów i unieważnia pretrenowane modele.

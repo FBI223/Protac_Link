@@ -110,7 +110,7 @@ ACTIVE = list(VARIANTS)   # baseline_* liczą się raz, bez uczenia
 
 TEST_GEN_SAMPLES = None            # ile przykładów testu do oceny (None = wszystkie)
 TOPK = 5                           # beam search w trybie AUTO: czy złoty linker jest w top-k
-PRED_HINTS = True                  # tryb PRED: podpowiedzi przewidziane z warheadu i E3 (las losowy uczony na train)
+PRED_HINTS = False                 # tryb PRED (podpowiedzi przewidziane z warheadu i E3, las losowy): domyślnie WYŁĄCZONY, bo wyszedł gorzej niż AUTO
 SAMPLE_PROMPTS = 100               # ile zapytań do próbkowania wielu linkerów (0 = pomiń)
 SAMPLES_PER_PROMPT = 5             # linkerów na zapytanie
 BOOTSTRAP = 2000                   # liczba powtórzeń bootstrapu
@@ -532,7 +532,9 @@ def report_model(model, d):
     """Tekst raportu dla jednego modelu + wnioski + wiersze do summary.csv."""
     variants = [v for v in VARIANTS if v in set(d["variant"])]
     rows, summary = [], []
-    tables = {"main": MAIN_METRICS, "plaus": PLAUS_METRICS, "pred": PRED_METRICS, "oracle": REPORT_METRICS}
+    tables = {"main": MAIN_METRICS, "plaus": PLAUS_METRICS, "oracle": REPORT_METRICS}
+    if "test_pred_exact" in d and d["test_pred_exact"].notna().any():       # tabela PRED tylko, gdy tryb był liczony (PRED_HINTS = True)
+        tables["pred"] = PRED_METRICS
     trows = {k: [] for k in tables}
     for v in variants:
         g = d[d["variant"] == v]
@@ -552,9 +554,9 @@ def report_model(model, d):
             "na zapytanie. `TV`: odległość rozkładu długości / typu wygenerowanych linkerów od rozkładu linkerów testu (0 = identyczne). "
             "Miary zagregowane (średnia ± odchylenie z ziaren), bez testów istotności; dla baseline'ów bez uczenia brak części kolumn.", "",
             md_table(heads(PLAUS_METRICS), trows["plaus"]), "",
-            "### 2. Podpowiedzi PRZEWIDZIANE z warheadu i E3 (PRED)", "",
-            "Długość, typ i rozpiętość przewiduje las losowy uczony tylko na train; kolumny `podp.` to jego trafność na teście.", "",
-            md_table(heads(PRED_METRICS), trows["pred"]), "",
+            *(["### 2. Podpowiedzi PRZEWIDZIANE z warheadu i E3 (PRED)", "",
+               "Długość, typ i rozpiętość przewiduje las losowy uczony tylko na train; kolumny `podp.` to jego trafność na teście.", "",
+               md_table(heads(PRED_METRICS), trows["pred"]), ""] if "pred" in trows else []),
             "### 3. ORACLE: podpowiedzi ze złotego linkera (górna granica, NIE wynik generatora)", "",
             "Model dostaje długość, typ i rozpiętość prawdziwego linkera, więc `exact` i `all_ok` mierzą dopasowanie do znanych wymiarów.", "",
             md_table(heads(REPORT_METRICS), trows["oracle"]), ""]
