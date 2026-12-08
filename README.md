@@ -2,7 +2,8 @@
 
 Projekt uczy model **BART** generować **linker PROTAC** (łącznik między ligandem białka docelowego, czyli
 *warheadem*, a ligandem ligazy E3) na podstawie dwóch kotwic i prostych parametrów sterujących: długości, typu linkera,
-klasy ligazy E3 i klasy celu białkowego.
+(opcjonalnie) klasy ligazy E3 i klasy celu białkowego. W aktualnej konfiguracji sterują długość, typ i rozpiętość linkera;
+tokeny E3 i celu są domyślnie wyłączone (ablacja nie wykazała ich wpływu).
 
 Uczenie ma dwa etapy, a oba używają **jednego tokenizera BPE**:
 
@@ -25,7 +26,7 @@ Protac_Link/
 │   ├── training/              model, pretraining, fine-tuning, generacja i ocena
 │   ├── inference/             inferencja modeli po fine-tuningu (warhead, E3, tokeny) + raport HTML z cząsteczkami
 │   ├── visualization/         wykresy kolejnych etapów pipeline'u i rysowanie cząsteczek (kolory ról)
-│   └── analysis/              ablacja, wykresy ablacji, porównanie rozkładów, benchmark kroku
+│   └── analysis/              ablacja, uczciwa ewaluacja (honest_eval), wykresy ablacji, porównanie rozkładów, benchmark kroku
 ├── DATASETS/                  dane (surowe bazy, unified/, pliki pretrainingu i fine-tuningu; stats/ = statystyki i wykresy)
 ├── tokenizer_bpe/             zapisany tokenizer (UWAGA: modele są z nim związane)
 ├── pretrained_models/         modele po pretreningu: <model>_bpe_pretrained/
@@ -86,7 +87,8 @@ Kolejność zależności: `convert_databases` → `data_prep` (potrzebuje `unifi
 
 ```
 pretraining:  [L_9] [LINK_PEG] [SPAN_6] kotwica1* <SEP> kotwica2*                      ->  *linker*
-fine-tuning:  [L_9] [LINK_PEG] [SPAN_6] [E3_CRBN] [TGT_KINASE] warhead* <SEP> E3*      ->  *linker*
+fine-tuning:  [L_9] [LINK_PEG] [SPAN_6] warhead* <SEP> E3*                              ->  *linker*
+opcjonalnie:  [L_9] [LINK_PEG] [SPAN_6] [E3_CRBN] [TGT_KINASE] warhead* <SEP> E3*      (config: data.finetune_conditioning.use_e3_token / use_target_token)
 ```
 
 | Token | Znaczenie | Gdzie |
@@ -94,15 +96,18 @@ fine-tuning:  [L_9] [LINK_PEG] [SPAN_6] [E3_CRBN] [TGT_KINASE] warhead* <SEP> E3
 | `[L_n]`, `[L_AUTO]` | liczba ciężkich atomów linkera bez `*` (4–30); AUTO = dowolna | pretraining i fine-tuning |
 | `[LINK_x]` | typ linkera: `PEG`, `ALKYL`, `CYCLIC`, `LINEAR` (AUTO = dowolny) | pretraining i fine-tuning |
 | `[SPAN_n]`, `[SPAN_AUTO]` | rozpiętość = liczba wiązań między dwoma punktami przyłączenia `*` (efektywna długość: pierścień skraca drogę, więc linker o tej samej liczbie atomów może mieć inną rozpiętość; maks. 32) | pretraining i fine-tuning |
-| `[E3_x]` | klasa ligazy: `CRBN`, `VHL`, `IAP`, `MDM2`, `OTHER`, `ANY` | tylko fine-tuning |
-| `[TGT_x]` | klasa celu: `KINASE`, `NUCLEAR`, `EPIGENETIC`, `BCL2`, `RAS_TF`, `OTHER`, `ANY` | tylko fine-tuning |
+| `[E3_x]` | klasa ligazy: `CRBN`, `VHL`, `IAP`, `MDM2`, `OTHER`, `ANY` | tylko fine-tuning; domyślnie wyłączony |
+| `[TGT_x]` | klasa celu: `KINASE`, `NUCLEAR`, `EPIGENETIC`, `BCL2`, `RAS_TF`, `OTHER`, `ANY` | tylko fine-tuning; domyślnie wyłączony |
 
-W zbiorze train każdy token jest losowo (10%, niezależnie) zastępowany wariantem `AUTO`/`ANY`, więc model działa też bez wskazówek.
+**Dropout tokenów** (zbiór train; val i test mają pełne tokeny): w `data.token_dropout_all` (0,25) przykładów WSZYSTKIE tokeny sterujące są neutralne
+naraz (`[L_AUTO] [LINK_AUTO] [SPAN_AUTO]`), a w pozostałych każdy token jest zastępowany osobno z `data.token_dropout` (0,1). Pierwszy mechanizm uczy trybu
+bez żadnej wskazówki (AUTO, główny wynik oceny), drugi wejść z częścią wskazówek. Wcześniej było tylko niezależne losowanie 10%, więc wejście bez wskazówek
+trafiało się w ok. 0,1% przykładów i tryb AUTO był dla modelu nowością (to był błąd, a nie dowód, że dropout szkodzi).
 Zgodność z `[SPAN_n]` mierzy metryka `span_ok` (wchodzi do `all_ok`); ablacja ma wariant `no_span` (ile daje ten token).
 
 **Dwa zabiegi przeciw przeuczeniu i niedopasowaniu pretrainingu do zadania:**
-- *Augmentacja SMILES w fine-tuningu* (`training.finetune.augment_smiles`, domyślnie `true`): w każdej epoce warhead i ligand E3 w wejściu
-  mają inną, losową notację SMILES (jak w Link-INVENT); target i walidacja/test zostają kanoniczne. Wariant `no_augment` w ablacji sprawdza, ile to daje.
+- *Augmentacja SMILES w fine-tuningu* (`training.finetune.augment_smiles`, domyślnie `false`, bo ablacja nie wykazała efektu): w każdej epoce warhead i ligand E3 w wejściu
+  mają inną, losową notację SMILES (jak w Link-INVENT); target i walidacja/test zostają kanoniczne. Wariant `augment` w ablacji porównuje ją z bazą bez augmentacji.
 - *Wagi typów linkera w pretreningu* (`data.linker_type_weights`, domyślnie PEG 6, ALKYL 2, CYCLIC 0,8, LINEAR 0,3): ChEMBL ma za dużo
   linkerów liniowych i za mało PEG względem PROTAC-ów (odległość TV typów ok. 0,28-0,32). Waga < 1 zostawia tyle cięć, waga > 1 dodaje (waga - 1) zapisów SMILES
   tego samego cięcia (to nie jest dokładny mnożnik: PEG 6 daje ok. 3,5x wierszy). Szacunek TV po ważeniu: ok. 0,09. Efekt sprawdzisz w `compare_distributions`.
@@ -112,6 +117,25 @@ liczba donorów wodoru; dla każdej metryki jest też wartość referencyjna `re
 Reguły typu linkera (kolejność ma znaczenie): `PEG` – jednostka `CH2-CH2-O-C` poza pierścieniem; `ALKYL` – co najmniej trzy
 kolejne nieobręczowe `CH2`; `CYCLIC` – dowolny pierścień; `LINEAR` – reszta. Wszystko jest w
 [protac_link/common/protac_format.py](protac_link/common/protac_format.py).
+
+## Ewaluacja: trzy tryby i uczciwe miary
+
+Samo „exact z podpowiedziami" jest zawyżone: tokeny `[L_n] [LINK_x] [SPAN_n]` pochodzą ze **złotego linkera**, więc model odtwarza linker o znanych
+wymiarach, czego w prawdziwym użyciu nie wiesz. Dlatego ablacja (`analysis/ablation.py`, `analysis/honest_eval.py`) oraz główny trening (`training/finetune.py` przez `training/honest_generation.py`) raportują trzy tryby, od najuczciwszego:
+
+| Tryb | Co dostaje model | Rola |
+|---|---|---|
+| **AUTO** | tokeny neutralne, bez żadnej wskazówki | **główny wynik** (`AUTO exact`, `AUTO top5`, `AUTO exact na nowych`) |
+| **PRED** | podpowiedzi przewidziane z warheadu i E3 (las losowy uczony na train) | realistyczne użycie |
+| **ORACLE** | podpowiedzi ze złotego linkera | górna granica, nie wynik generatora |
+
+Dodatkowe miary i punkty odniesienia:
+- **exact na nowych linkerach** (spoza train, ok. 17% testu): jedyna miara, czy model coś generuje, a nie wybiera ze znanej biblioteki (ok. 83% linkerów testu jest w train);
+- **baseline'y bez podpowiedzi:** `baseline_nn` (linker najbardziej podobnej pary warhead+E3 z train) i `baseline_freq_auto` (najczęstszy linker); `baseline_freq` ma podpowiedzi (oracle);
+- **przeciek test → train po podobieństwie warheadów** (Tanimoto), raportowany przez `prepare_finetune_data` i na początku `summary.md` ablacji. Split `target`
+  nie ma wspólnych celów, ale zmierzono, że ok. 15% testu ma warhead z Tanimoto >= 0,7 w train (analogi tej samej serii), a ok. 31% >= 0,5; identyczny warhead 6%.
+
+Klasyfikator podpowiedzi jest na razie słaby (długość ±1: ok. 29%, typ: 52%, rozpiętość ±1: 31%), więc PRED mieści się między AUTO a ORACLE bliżej AUTO.
 
 ## Modele i stan
 
@@ -132,6 +156,12 @@ parametry uczenia tylko w `training.finetune`/`training.pretraining`. Żeby mie�
   `bart_bpe_ft_lr1e-05`, val loss 1,03, na teście 100% poprawnych linkerów, 95,8% poprawnych i zgodnych z `[L_n]`,
   `[LINK_x]` (bez `[SPAN_n]`, którego wtedy nie było) oraz możliwych do wstawienia między warhead i E3; dokładne odtworzenie linkera z bazy 28,6% (top-5: 54%).
   (W starym przebiegu T5 był gorszy: `all_ok` 90,4%; ten kod usunięto.)
+- **Ablacja `full`** (split `target`, 3 ziarna, [ablation_runs_target_full/summary.md](ablation_runs_target_full/summary.md); wyniki ORACLE, czyli z podpowiedziami):
+  pretraining daje exact 33,0% wobec 22,1% bez niego (udział nowych linkerów 14,8% wobec 4,7%), a przy 10% danych fine-tuningu `all_ok` jest takie samo (89,2% wobec 89,4%);
+  usunięcie `[L_n]`+`[LINK_x]` obniża exact o 19 pp, a `[SPAN_n]` o 9 pp; `[E3_x]` i `[TGT_x]` nie zmieniają exact (33,3-33,5% wobec 33,0%, przedziały obejmują 0);
+  augmentacja bez efektu. **Bez podpowiedzi (AUTO) exact to tylko 0,9-3,8%**, czyli poziom najprostszego baseline'u; dropout tokenów nie działał z powodu błędu opisanego wyżej.
+  Na tej podstawie: tokeny E3/TGT i augmentacja wyłączone, dropout naprawiony, ewaluacja rozszerzona o tryby AUTO/PRED/ORACLE. **Nowa ablacja po tych zmianach jeszcze się nie odbyła**
+  (wymaga `prepare_finetune_data` i nowego `RUN_TAG`); kod sprawdzono testem dymnym (baseline'y i krótki trening jednego modelu).
 
 ## Dlaczego tak (zasady projektu)
 
@@ -147,7 +177,9 @@ parametry uczenia tylko w `training.finetune`/`training.pretraining`. Żeby mie�
    z train; to naprawiono, więc wyniki sprzed poprawki (`finetuned_models_target`, `ablation_runs_target` z 7.12.2026) są nieporównywalne.
    Dodatkowo `search_trials` losuje układy grup i wybiera ten, w którym val i test mają skład klas celu, ligaz i typów linkera najbliższy całości
    (`balance_columns`), żeby test nie był np. w 65% jedną klasą. `exact` ma sufit poniżej 100% (`exact_ceiling`, bo ta sama para warhead+E3 bywa
-   z kilkoma linkerami), więc porównuj go z sufitem, a główną metryką jest `all_ok`.
+   z kilkoma linkerami), więc porównuj go z sufitem (wynika on z duplikatów par, a nie z obecności linkera w train). Główną miarą jest wynik BEZ podpowiedzi (AUTO),
+   a nie `all_ok` ani exact z podpowiedziami (zob. „Ewaluacja”). Pomiar splitu `target`: cele z testu nie występują w train, ale 6% warheadów jest identycznych,
+   ok. 15% ma analog (Tanimoto >= 0,7), a 83% linkerów testu występuje w train.
 5. **Opcje AUTO** – model działa zarówno z pełnymi wskazówkami, jak i bez nich.
 
 ## Znane ograniczenia i otwarte sprawy
@@ -177,6 +209,12 @@ parametry uczenia tylko w `training.finetune`/`training.pretraining`. Żeby mie�
   Dla `baseline_freq` werdykt opiera się na `exact`, bo `len_ok`/`type_ok` spełnia z konstrukcji. Przedziały ufności nie
   uwzględniają zmienności między ziarnami. Wersja z `STOP_RULE="fixed"` nie była jeszcze uruchomiona na pełnych danych. Reguły `val_loss` i `fixed`
   różnią się też harmonogramem LR (stały z rozgrzewką vs cosine). LR wariantów z pretreningiem ablacja bierze sama z wyników `finetune`.
+- **Patenty (`DATASETS/PROTAC_PATENTDB`, ok. 56 tys. struktur, bez aktywności) są nieużywane.** Nie dodawaj ich do pretreningu: analogi testowych warheadów razem z ich
+  prawdziwymi linkerami podałyby odpowiedź (przeciek). Bezpieczniej dołożyć je do fine-tuningu PRZED splitem: rozciąć (tylko pewność `high`), nadać grupy (cel po
+  mapowaniu nazwy na UniProt, a bez celu rusztowanie warheadu), usunąć duplikaty par i podzielić razem z resztą, żeby grupy testu nie trafiły do train. To największe
+  możliwe powiększenie danych (obecnie ok. 26 tys. wierszy).
+- **Linkery dominujące w train** (propyl, piperydyna itd.) zawyżają exact i uczą powtarzania; rozważ ograniczenie liczby wystąpień jednego linkera lub ważenie próbek.
+- **Podpowiedzi przewidywane (PRED) są słabe** (zob. „Ewaluacja”); poprawa klasyfikatora podpowiedzi albo retrieval (podanie modelowi linkerów z podobnych warheadów z train) to kolejne kroki.
 - Przebudowanie tokenizera (`build_tokenizers`) zmienia identyfikatory tokenów i unieważnia pretrenowane modele.
 
 ## Co usunięto przy porządkach

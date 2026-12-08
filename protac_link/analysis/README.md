@@ -5,10 +5,34 @@ Skrypty pomocnicze do oceny wyników; żaden nie jest potrzebny do samego trenin
 | Skrypt (`python -m protac_link.analysis.<nazwa>`) | Rola |
 |---|---|
 | `ablation` | ablacja fine-tuningu: ile daje pretraining, tokeny sterujące (E3, cel, długość, typ), dropout tokenów i ilość danych. Warianty w słowniku `VARIANTS`, aktywne w `ACTIVE`, ziarna w `SEEDS`. Wyniki: `ablation_runs_<split>/results/*.json`, `per_example/*.npz` |
+| `honest_eval` | uczciwa ewaluacja używana przez `ablation` i `prepare_finetune_data` (bez torcha): baseline najbliższego sąsiada (`NeighbourBaseline`), klasyfikator podpowiedzi długości/typu/rozpiętości z warheadu i E3 (`HintPredictor`), przeciek test → train po podobieństwie warheadów (`leakage_stats`, `leakage_lines`) |
 | `ablation_plots` | (Ustawienie `RUN_TAG` musi być takie samo jak w `ablation`.) Wykresy z wyników ablacji (przegląd, różnice z 95% CI, krzywa uczenia, jakość vs nowość, porównanie splitów) → `ablation_runs_<split>/wykresy*/` + `dane_wykresow.csv` |
 | `compare_distributions` | porównanie rozkładu długości i typu linkera: pretraining vs bazy PROTAC (odległość TV); nie wymaga RDKit |
 | `benchmark_step` | diagnostyka wolnego treningu: osobno środowisko GPU, czysta prędkość GPU, dataloader i krok modelu (`--batch N`) |
 | `stats` | `paired_bootstrap` (różnica średnich z przedziałem ufności i p) i `mean_sd`; używane przez ablację i jej wykresy, bez torcha |
+
+## Jak czytać wyniki: trzy tryby oceny
+
+Wynik „z podpowiedziami" daje modelowi długość, typ i rozpiętość **prawdziwego** linkera, więc mierzy odtwarzanie linkera o znanych
+wymiarach, a nie generowanie. Dlatego raport (`summary.md`) ma trzy tabele, od najuczciwszej:
+
+| Tryb | Co dostaje model | Kolumny | Rola |
+|---|---|---|---|
+| **AUTO** | tokeny neutralne (`[L_AUTO] [LINK_AUTO] [SPAN_AUTO]`) | `AUTO exact`, `AUTO top5`, `AUTO exact na nowych`, `AUTO valid+skład.` | **główny wynik** |
+| **PRED** | podpowiedzi przewidziane z warheadu i E3 (las losowy uczony tylko na train; trafność w kolumnach `podp.`) | `PRED exact`, `PRED exact na nowych`, `PRED valid` | realistyczne użycie |
+| **ORACLE** | podpowiedzi ze złotego linkera | `exact`, `all_ok`, `len_ok`... | górna granica, tylko dodatek |
+
+- **`na nowych`** = exact liczony wyłącznie na przykładach, których złotego linkera nie ma w train (ok. 17-18% testu przy splicie `target`).
+  To jedyna miara, czy model coś generuje, a nie wybiera ze znanej biblioteki. Baseline'y wybierające z train mają tu z konstrukcji 0.
+- **`AUTO top5`** = złoty linker jest wśród 5 propozycji beam search (`TOPK`).
+- **Baseline'y:** `baseline_nn` (linker z najbardziej podobnej pary warhead+E3 z train, bez podpowiedzi), `baseline_freq_auto` (najczęstszy linker, bez
+  podpowiedzi), `baseline_freq` (najczęstszy linker o zadanej długości, typie i rozpiętości, **z** podpowiedziami = oracle). Model, który nie bije
+  `baseline_nn` w trybie AUTO, uczy się głównie częstości i podobieństwa, a nie generowania.
+- **Przeciek test → train** (sekcja na początku raportu): po identycznych napisach i po podobieństwie warheadów (Tanimoto >= 0,5 i 0,7, Morgan r=2).
+  Split `target` rozdziela cele białkowe, ale analogi warheadów z tej samej serii mogą zostać w train; przy splicie z 2026-12 ok. 15% testu miało warhead
+  z Tanimoto >= 0,7 w train, a ok. 83% linkerów testu występowało w train.
+- Flagi na przykład (`per_example/*.npz`) mają klucze `auto_*`, `pred_*`, `*_novel`; miary na nowych linkerach mają NaN poza przykładami z nowym linkerem,
+  a tryb, którego wariant nie oceniał (np. baseline bez podpowiedzi w trybie oracle), jest pustą kolumną `-`, nie 0%.
 
 ## Ustawienia ablacji
 
@@ -26,9 +50,17 @@ Skrypty pomocnicze do oceny wyników; żaden nie jest potrzebny do samego trenin
 - Ocena BEZ wskazówek (`test_auto_valid`, `test_auto_all_ok`, `test_auto_exact`, `test_auto_novel`): te same przykłady testu z wszystkimi tokenami neutralnymi
   (`[L_AUTO]`, `[LINK_AUTO]`, `[SPAN_AUTO]`, `[E3_ANY]`, `[TGT_ANY]`). Dzięki niej widać, ile daje dropout tokenów (`no_dropout` nigdy nie widział tokenów neutralnych).
   Ustawienia domyślne to 3 ziarna i `RUN_TAG = "full"` (wyniki w `ablation_runs_target_full`; stary `quick` zostaje jako archiwum bez oceny AUTO).
-- Nowe warianty: `no_span` (bez `[SPAN_n]`) i `no_augment` (bez augmentacji SMILES warheadu/E3 w treningu); `no_cond` usuwa też `[SPAN_n]`.
+- **Warianty `no_e3`, `no_tgt`, `no_e3_tgt` i `no_augment` usunięto:** po decyzjach z ablacji `full` tokeny `[E3_x]`/`[TGT_x]` i augmentacja są wyłączone
+  w `config.yaml`, więc byłyby tożsame z bazą (`pretrained`). Wariant `augment` (augmentacja włączona) zostaje do porównania z bazą.
+  Pytanie odwrotne (czy dodanie E3/celu coś daje) wymaga włączenia `use_e3_token`/`use_target_token` w config.yaml i ponownego `prepare_finetune_data`.
+- `PRED_HINTS` (klasyfikator podpowiedzi, uczony raz na train), `TOPK` (beam search w trybie AUTO) i `SAMPLE_PROMPTS` to ustawienia na górze `ablation.py`.
+- Dropout tokenów jest teraz dwuczęściowy (`data.token_dropout_all` + `data.token_dropout`, patrz `data/README.md`), więc `no_dropout` mierzy realną wartość trybu AUTO;
+  wcześniej niezależne losowanie dawało wejście bez żadnej wskazówki w ok. 0,1% przykładów, a wynik AUTO nie mówił nic o dropoutcie.
+- Warianty: `no_span` (bez `[SPAN_n]`); `no_cond` usuwa też `[SPAN_n]`.
   Zgodność z `[SPAN_n]` to flaga `span_ok` (wchodzi do `all_ok`); raport ma też SA score i odsetek PAINS. `baseline_freq` wybiera linker o zadanej długości, typie i rozpiętości.
-- Szybki test: `STOP_RULE="fixed"`, `MAX_EPOCHS=8`, `RUN_TAG="v2"`, `ACTIVE=["pretrained","no_e3_tgt","no_dropout"]` (+ `baseline_freq`).
+- Szybki test: `STOP_RULE="fixed"`, `MAX_EPOCHS=8`, `RUN_TAG="v2"`, `ACTIVE=["pretrained","no_dropout","baseline_nn"]` (+ `baseline_freq_auto`);
+  do testu dymnego dodatkowo `TEST_GEN_SAMPLES=300`, `SAMPLE_PROMPTS=0`.
+- Nowy przebieg po zmianach (E3/TGT, dropout, augmentacja) wymaga `prepare_finetune_data` i nowego `RUN_TAG` (np. `"v2"`), żeby nie mieszać z `full`.
 
 `ablation` używa funkcji z `training.finetune` (`fit`, flagi tokenów) i `training.generation`, więc zmiany w fine-tuningu
 automatycznie obejmują ablację. Każde ziarno trenuje osobny model, więc pełna ablacja trwa długo; zacznij od małego `ACTIVE`.

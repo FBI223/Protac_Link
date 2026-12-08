@@ -16,4 +16,16 @@ Dropout tokenów. Wygląda, jakby szkodził (bez niego wynik lepszy o 1,7 pkt), 
 Czy ablacja była warta zachodu
 Tak. Dzięki niej wiem, że [L_n], [LINK_x], [SPAN_n] i pretraining się opłacają. Poza tym [E3_x] i [TGT_x] prawdopodobnie można wyrzucić, co uprości projekt, a nie wiedziałbym o tym bez porównania. Brakuje jeszcze dwóch rzeczy: kilku ziaren i testu na wejściach bez tokenów (dla dropoutu).
 
+AKTUALIZACJA PO ABLACJI `full` (split target, 3 ziarna) I POPRAWKACH
+
+Co potwierdziła (wyniki ORACLE, czyli z podpowiedziami ze złotego linkera): pretraining (exact 33,0% wobec 22,1% bez niego), [L_n] i [LINK_x] (bez nich exact -19 pp), [SPAN_n] (bez niego -9 pp).
+Bez efektu: [E3_x] i [TGT_x] (exact 33,3-33,5% wobec 33,0%, przedziały obejmują 0), augmentacja SMILES; dropout (+0,8 pp, p=0,010) nie przeżywa korekty na wielokrotne testy.
+
+Czego z tej ablacji NIE wolno wnioskować:
+- 33% exact to wynik Z podpowiedziami. Bez podpowiedzi (tryb AUTO) exact wynosi 0,9-3,8%, czyli poziom najprostszego baseline'u. Głównym wynikiem ma być AUTO.
+- Dropout tokenów nie działał z powodu błędu: tokeny były gaszone niezależnie (p=0,1), więc wejście bez żadnej wskazówki zdarzało się w ok. 0,1% przykładów. AUTO exact wyszedł 1,7% z dropoutem i 3,3% bez niego, bo model nigdy nie widział takiego wejścia. To błąd implementacji, a nie dowód, że dropout szkodzi.
+- Poprzedni wniosek „split pair ma przeciek 93-94% / 99%" dotyczył innego splitu. Ta ablacja szła na splicie target: cele z testu nie występują w train, 6% warheadów jest identycznych, ok. 15% ma analog (Tanimoto >= 0,7), a 83% linkerów testu jest w train (17% nowych). „Sufit" exact ok. 48% wynika z duplikatów par warhead+E3 z wieloma linkerami, a nie z obecności linkera w train.
+
+Decyzje: tokeny [E3_x] i [TGT_x] wyłączone (config: data.finetune_conditioning), augmentacja wyłączona, dropout naprawiony (token_dropout_all 0,25 + token_dropout 0,1). Ablacja ma teraz trzy tryby (AUTO, PRED, ORACLE), baseline'y bez podpowiedzi (baseline_nn, baseline_freq_auto), exact na nowych linkerach i raport przecieku po podobieństwie. Nowy przebieg jeszcze się nie odbył. Szczegóły: README.md w korzeniu i protac_link/analysis/README.md.
+
 Jedna uczciwa uwaga: nawet z najlepszymi tokenami model przewyższa trywialny baseline (“weź najczęstszy linker o tej długości, typie i rozpiętości”) o ok. 13 punktów w trafianiu linkerów z bazy (33,7% vs 20,5%). Duża część wyniku wynika z tego, że te same linkery powtarzają się w train i teście.

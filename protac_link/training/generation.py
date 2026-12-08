@@ -210,6 +210,9 @@ def evaluate_generation(model, tokenizer, rows, add_eos, max_in, train_linkers, 
     row_refs = [pair_refs.get(pair_key(inp), set()) for inp, _ in kept]
     out["exact_any"] = pct(c["canon"] is not None and c["canon"] in rr for c, rr in zip(checks, row_refs))
     out["exact_ceiling"] = 100.0 * ceiling
+    novel_gold = [r is not None and r not in train_linkers for r in refs]        # złoty linker spoza train
+    out["novel_targets"] = pct(novel_gold)
+    out["exact_novel"] = pct(c["canon"] is not None and c["canon"] == r for c, r, nv in zip(checks, refs, novel_gold) if nv)
     out["len_ok"] = pct(c["len_ok"] for c in checks if c["len_ok"] is not None)
     out["type_ok"] = pct(c["type_ok"] for c in checks if c["type_ok"] is not None)
     out["span_ok"] = pct(c["span_ok"] for c in checks if c["span_ok"] is not None)

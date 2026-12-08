@@ -15,6 +15,10 @@ Format wejścia modelu: [L_n] [LINK_x] [SPAN_n] [E3_x] [TGT_x] warhead* <SEP> E3
 Augmentacja (training.finetune.augment_smiles): w każdej epoce warhead i E3 mają losową notację SMILES (target kanoniczny).
 
 Trening: najlepsza epoka wybierana po eval_loss na walidacji, zatrzymanie po `patience` epokach bez poprawy (config.yaml).
+Wynik główny na teście to tryb AUTO (model dostaje tylko warhead i E3, wszystkie tokeny sterujące neutralne) oraz PRED (podpowiedzi
+przewidziane z warheadu i E3), razem z baseline'ami bez uczenia (najbliższy sąsiad, najczęstszy linker) i exact na linkerach spoza train
+(training/honest_generation.py, analysis/honest_eval.py; wyłączasz przez HONEST_EVAL). Tryb z podpowiedziami ze złotego linkera (ORACLE)
+zostaje w raporcie jako górna granica, nie jako wynik generatora.
 Ocena po treningu (walidacja i test): generacja zachłanna (ważność, dokładne odtworzenie, zgodność długości i typu,
 rozpiętość [SPAN_n], nowość linkera względem train, możliwość podstawienia między warhead i E3, jakość chemiczna: SA, PAINS,
 udział wiązań rotowalnych, donory wodoru), beam search (top-k) oraz próbkowanie wielu
@@ -34,7 +38,9 @@ from transformers import EarlyStoppingCallback, set_seed
 
 from protac_link.common.chem import canon
 from protac_link.common.config import abspath, finetune_paths, load_config
+from protac_link.analysis.honest_eval import leakage_lines
 from protac_link.training.generation import evaluate_generation, random_subset
+from protac_link.training.honest_generation import HonestContext, evaluate_honest
 from protac_link.training.models import MODEL_CLASSES
 from protac_link.training.train_utils import (LengthBucketTrainer, batch_plan, check_position_limits, df_to_md,
                                               build_train_dataset, free_memory, get_lengths, length_limits, load_tokenizer,
@@ -50,6 +56,8 @@ RECOMPUTE = True              # True = policz od nowa także przebiegi z gotowym
 VAL_GEN_SAMPLES = 1000         # ile przykładów walidacji do oceny generacji (None = wszystkie)
 TEST_GEN_SAMPLES = None        # ile przykładów testu do oceny generacji (None = wszystkie)
 TOPK_BEAMS = 5                 # beam search: top-k odtworzenia (tylko na teście; 1 = pomiń)
+HONEST_EVAL = True             # uczciwa ocena na teście: AUTO (bez podpowiedzi, wynik główny), PRED, baseline'y, exact na nowych linkerach
+PRED_HINTS = True              # tryb PRED: podpowiedzi przewidziane z warheadu i E3 (las losowy uczony na train)
 SAMPLE_PROMPTS = 200           # ile zapytań z testu do próbkowania wielu linkerów (0 = pomiń)
 SAMPLES_PER_PROMPT = 10        # ile linkerów próbkować na jedno zapytanie
 GEN_KW = dict(batch_size=128, max_new=64, temperature=1.0, top_p=0.95)   # max_new: linker <= 30 atomów, p99 targetu to 8 tokenów
@@ -147,16 +155,34 @@ def build_report():
     df = df.sort_values("val_eval_loss").reset_index(drop=True)   # wybór po walidacji, nie po teście
     os.makedirs(OUT_DIR, exist_ok=True)
     df.to_csv(os.path.join(OUT_DIR, "summary.csv"), index=False)
+    main_cols = ["run", "lr", "best_epoch", "train_min", "val_eval_loss", "test_auto_exact", "test_auto_top5", "test_auto_exact_novel",
+                 "test_auto_valid", "test_auto_all_ok", "test_pred_exact", "test_pred_exact_novel"]
     cols = ["run", "lr", "best_epoch", "train_min", "val_eval_loss", "val_valid", "val_exact", "val_len_ok",
-            "val_type_ok", "val_span_ok", "val_novel", "test_valid", "test_exact", "test_exact_any", "test_exact_ceiling", "test_top5",
+            "val_type_ok", "val_span_ok", "val_novel", "test_valid", "test_exact", "test_exact_novel", "test_exact_any", "test_exact_ceiling", "test_top5",
             "test_top5_any", "test_len_ok", "test_type_ok", "test_span_ok",
             "test_all_ok", "test_sample_all_ok", "test_sample_unique", "test_sample_novel", "test_sample_distinct_ok"]
     quality = ["run", "test_sa_mean", "test_ref_sa_mean", "test_rot_ratio_mean", "test_ref_rot_ratio_mean", "test_hbd_mean",
                "test_ref_hbd_mean", "test_pains", "test_ref_pains"]
     best = df.iloc[0]
     text = ["# Fine-tuning - podsumowanie", "",
-            "Sortowanie po val_eval_loss (wybór modelu po walidacji; test tylko do raportu).", "",
-            df_to_md(df[[c for c in cols if c in df.columns]]), "",
+            "Sortowanie po val_eval_loss (wybór modelu po walidacji; test tylko do raportu).", ""]
+    if "test_auto_exact" in df.columns:
+        text += ["## 1. Wynik główny: AUTO (bez podpowiedzi) i PRED (podpowiedzi przewidziane z warheadu i E3)", "",
+                 "*auto_exact* / *auto_top5*: trafienie w linker z bazy, gdy model dostaje tylko warhead i E3 (wszystkie tokeny sterujące neutralne). "
+                 "*_exact_novel*: to samo tylko na przykładach, których linkera nie ma w train (czyli prawdziwa generacja, a nie wybór z biblioteki). "
+                 "*pred_*: tokeny [L_n] [LINK_x] [SPAN_n] przewidziane klasyfikatorem uczonym na train.", "",
+                 df_to_md(df[[c for c in main_cols if c in df.columns]]), ""]
+        base = [f"nn: top-1 {best['test_baseline_nn_exact']:.1f}%, top-5 {best['test_baseline_nn_top5']:.1f}%",
+                f"najczęstszy linker: top-1 {best['test_baseline_freq_exact']:.1f}%, top-5 {best['test_baseline_freq_top5']:.1f}%"]
+        text += ["Punkty odniesienia bez uczenia i bez podpowiedzi (te same przykłady testu; model musi je pobić): " + " | ".join(base), ""]
+        if "test_pred_len_within1" in df.columns:
+            text += [f"Klasyfikator podpowiedzi (test): długość ±1 {best['test_pred_len_within1']:.0f}%, typ {best['test_pred_type_acc']:.0f}%, "
+                     f"rozpiętość ±1 {best['test_pred_span_within1']:.0f}%.", ""]
+        if "leak_warhead_podobny_0.7" in df.columns:
+            text += [f"Przeciek test -> train: identyczny warhead {best['leak_warhead_identyczny']:.0%}, podobny warhead (Tanimoto >= 0.7) "
+                     f"{best['leak_warhead_podobny_0.7']:.0%}, linker spoza train {best['leak_linker_nowy']:.0%}.", ""]
+        text += ["## 2. ORACLE: podpowiedzi ze złotego linkera (górna granica, NIE wynik generatora)", ""]
+    text += [df_to_md(df[[c for c in cols if c in df.columns]]), "",
             "Jakość chemiczna wygenerowanych linkerów (test, generacja zachłanna; *ref_* = te same wskaźniki dla linkerów z bazy):", "",
             df_to_md(df[[c for c in quality if c in df.columns]]), "",
             f"- Najlepszy wg walidacji: **{best['run']}** (val_eval_loss {best['val_eval_loss']:.3f})", "",
@@ -176,7 +202,7 @@ def build_report():
 # ----------------------------------------------------------------------
 # Jeden przebieg
 # ----------------------------------------------------------------------
-def run_finetune(run, lr, run_name, raw, rows, train_linkers, cache):
+def run_finetune(run, lr, run_name, raw, rows, train_linkers, cache, honest=None):
     model_type, tok_type = run["type"], run["tokenizer"]
     set_seed(SEED)
     max_in, max_tgt = length_limits(PT, run)
@@ -215,7 +241,11 @@ def run_finetune(run, lr, run_name, raw, rows, train_linkers, cache):
         result.update({f"val_{k}": v for k, v in gm.items()})
         gm = evaluate_generation(model, tokenizer, test_rows, add_eos, max_in, train_linkers, topk=TOPK_BEAMS,
                                  n_sample_prompts=SAMPLE_PROMPTS, samples_per_prompt=SAMPLES_PER_PROMPT, **GEN_KW)
-        result.update({f"test_{k}": v for k, v in gm.items()})
+        result.update({f"test_{k}": v for k, v in gm.items()})   # to jest tryb ORACLE (podpowiedzi ze złotego linkera): górna granica
+        if honest is not None:                                   # tryb AUTO (wynik główny), PRED i baseline'y bez podpowiedzi
+            hm = evaluate_honest(model, tokenizer, test_rows, add_eos, max_in, train_linkers, honest, topk=max(TOPK_BEAMS, 2), **GEN_KW)
+            result.update({f"test_{k}": v for k, v in hm.items()})
+            result.update({f"leak_{k}": v for k, v in honest.leakage.items()})
 
         if SAVE_MODEL:
             final_dir = os.path.join(OUT_DIR, run_name)
@@ -248,6 +278,13 @@ def main():
     print(f"Fine-tuning: train={len(raw['train']):,}, val={len(raw['val']):,}, test={len(raw['test']):,} | "
           f"unikalnych linkerów w train: {len(train_linkers):,}")
 
+    honest = None
+    if HONEST_EVAL:
+        honest = HonestContext(pd.read_csv(DATA.train), pd.read_csv(DATA.test), PRED_HINTS)
+        print("\n".join(leakage_lines(honest.leakage, "test")))
+        if PRED_HINTS:
+            print("Klasyfikator podpowiedzi (test): " + ", ".join(f"{k}={v:.1f}" for k, v in honest.hint_accuracy.items()))
+
     cache, failed = {}, []
     for run in TRAIN_CFG["models"]:
         base = f"{run['type']}_{run['tokenizer']}"
@@ -263,7 +300,7 @@ def main():
                 continue
             print(f"\n{'=' * 60}\nFine-tuning: {run_name}\n{'=' * 60}")
             try:
-                run_finetune(run, lr, run_name, raw, rows, train_linkers, cache)
+                run_finetune(run, lr, run_name, raw, rows, train_linkers, cache, honest)
             except torch.cuda.OutOfMemoryError:
                 print(f"[{run_name}] BRAK PAMIĘCI GPU - zmniejsz training.finetune.per_device_batch_size w config.yaml. Idę dalej.")
                 failed.append(run_name)

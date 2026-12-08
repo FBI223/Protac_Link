@@ -21,10 +21,14 @@ Zamienia surowe bazy i ChEMBL na pliki, na których uczą się modele. Kolejnoś
 - `convert_databases.py` – czytniki baz o różnych formatach (xlsx/csv/txt/parquet) → wspólny format; rozkład równolegle,
   z limitem czasu na cząsteczkę (SIGALRM, dlatego Linux).
 - `data_prep.py` – pretraining (wykluczanie PROTAC-ów z ChEMBL wg `data.exclude` w config.yaml, domyślnie `like`: `exact` = cząsteczki identyczne z PROTAC-ami z baz, `like` = exact + cząsteczki z motywem ligandu E3 i >= 40 atomów, `none` = bez wykluczania; flaga `--exclude` ma pierwszeństwo): każdą cząsteczkę ChEMBL tnie w 2 miejscach na `kotwica1 – linker – kotwica2`; wejście ma losowe
-  warianty SMILES kotwic (augmentacja), cel jest zawsze kanoniczny; długość linkera 4–30; ok. 10% `[L_AUTO]`, `[LINK_AUTO]` i `[SPAN_AUTO]` (niezależnie); wagi typów linkera (`data.linker_type_weights`): typ z wagą >1 dostaje dodatkowe warianty wejścia (więcej wierszy), z wagą <1 część cięć jest losowo odrzucana.
+  warianty SMILES kotwic (augmentacja), cel jest zawsze kanoniczny; długość linkera 4–30; dropout tokenów: w `data.token_dropout_all` (0,25) wierszy WSZYSTKIE tokeny są neutralne naraz (`[L_AUTO] [LINK_AUTO] [SPAN_AUTO]`), a w pozostałych każdy token osobno z `data.token_dropout` (0,1) (zmiana wymaga ponownego `data_prep` i pretreningu; nie jest potrzebna, żeby tryb AUTO działał, bo uczy go fine-tuning); wagi typów linkera (`data.linker_type_weights`): typ z wagą >1 dostaje dodatkowe warianty wejścia (więcej wierszy), z wagą <1 część cięć jest losowo odrzucana.
 - `prepare_finetune_data.py` – łączy bazy, deduplikuje, dodaje tokeny sterujące (rzadkie kategorie < `min_token_count` łączy w
   `OTHER`/`AUTO`) i dzieli dane strategią z `config.yaml` (`pair`, `linker`, `warhead`, `warhead_scaffold`, `target`, `e3`,
-  `random`); wypisuje raport przecieków między train, val i test.
+  `random`); wypisuje raport przecieków między train, val i test, także po **podobieństwie warheadów** (Tanimoto >= 0,5 i 0,7; `analysis/honest_eval.py`)
+  i udział linkerów spoza train. Tokeny w wejściu: `[L_n] [LINK_x] [SPAN_n]` zawsze; `[E3_x]` i `[TGT_x]` tylko po włączeniu
+  `data.finetune_conditioning.use_e3_token` / `use_target_token` (domyślnie wyłączone: ablacja nie wykazała ich wpływu, a pretraining ich nie zna, więc
+  usunięcie nie wymaga nowego pretreningu ani tokenizera). Dropout tokenów w train: `token_dropout_all` (wszystkie tokeny neutralne naraz, domyślnie 0,25) i
+  `token_dropout` (każdy token osobno, 0,1); val i test mają pełne tokeny. Samo niezależne losowanie dawało wejście bez żadnej wskazówki w ok. 0,1% przykładów.
 - `dataset_stats.py` – statystyki datasetów: źródła i nakładanie się baz, rozmiary splitów, przecieki (te same linkery, warheady, cele w train i test),
   kategorie tokenów, rozkład długości i typu linkera, porównanie z pretrainingiem (odległość TV). Tabele są też używane przez
   `visualization/dataset_plots.py`.

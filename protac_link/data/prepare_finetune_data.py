@@ -20,6 +20,7 @@ from rdkit.Chem.Scaffolds import MurckoScaffold
 
 from protac_link.common.chem import mol_or_none, n_dummies, no_stereo, strip_dummies
 from protac_link.common.config import abspath, load_config
+from protac_link.analysis.honest_eval import leakage_lines, leakage_stats
 from protac_link.common.protac_format import build_input, e3_class, linker_span, linker_type, target_class
 
 # Strategie splitu: klucz = kolumna grupująca (grupa trafia w całości do jednego zbioru)
@@ -361,6 +362,13 @@ def print_report(final, strategy, val_frac, test_frac, seed, has_target):
         if name != "train" and len(part):   # raport przecieków: jaka część val/test jest już w train
             print("         już w train -> " + " | ".join(f"{lbl}: {part[col].isin(tr[col].tolist()).mean():.0%}"
                                                           for lbl, col in leak_keys))
+    # przeciek po PODOBIEŃSTWIE: identyczne napisy nie wystarczą, bo analogi warheadu z tej samej serii też podpowiadają odpowiedź
+    print("\nPrzeciek po podobieństwie warheadów (Tanimoto, Morgan r=2) i linkery spoza train:")
+    cols = ["input", "target"] + (["target_uniprot"] if "target_uniprot" in final else [])
+    for name in ("val", "test"):
+        part = final[final["split"] == name]
+        if len(part) and len(tr):
+            print("  " + "\n  ".join(leakage_lines(leakage_stats(tr[cols], part[cols]), name)))
     print(f"Długość linkera: min {final['linker_len'].min()}, mediana {int(final['linker_len'].median())}, "
           f"max {final['linker_len'].max()}")
 

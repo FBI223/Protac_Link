@@ -8,10 +8,16 @@ Model to BART (6+6 warstw, ok. 47 mln parametrów) trenowany od zera, a potem do
 | `models.py` | `get_model("bart", ...)` i `MODEL_CLASSES` do wczytywania zapisanych modeli |
 | `train_utils.py` | wspólne narzędzia: podział batcha (`batch_plan`), `LengthBucketTrainer` (batche z przykładów o podobnej długości), tokenizacja bez obcinania, argumenty Trainera (bf16 na GPU), tabele Markdown |
 | `generation.py` | `build_prompts`, `generate` (beam search i próbkowanie), `check_sample` i `evaluate_generation`: metryki poprawności linkera |
+| `honest_generation.py` | uczciwa ocena testu dla `finetune.py`: `evaluate_honest` (tryb AUTO bez podpowiedzi, tryb PRED, baseline'y bez uczenia, exact na nowych linkerach), `HonestContext` (baseline'y, klasyfikator podpowiedzi i przeciek liczone raz na przebieg), `neutralize` i `novel_target_mask` (używa ich też ablacja) |
 | `pretrain.py` | pełny pretraining na `DATASETS/pretraining_dataset.csv` → `pretrained_models/<model>_bpe_pretrained/`; `SKIP_FINISHED` pomija gotowe modele, `RESUME` wznawia przerwany trening z ostatniego checkpointu |
 | `finetune.py` | fine-tuning (`fit(..., stop_rule="val_loss"|"fixed")`: early stopping na val albo stała liczba epok),  ocena generacji na val i test → `finetuned_models_<split>/` (`summary.md`, `results/*.json`) |
 
-Augmentacja SMILES w fine-tuningu (`training.finetune.augment_smiles`): `train_utils.AugmentedDataset` przy każdym pobraniu przykładu losuje notację SMILES
+`finetune.py` raportuje na teście (`summary.md`, sekcja 1) **tryb AUTO** (wynik główny: model dostaje tylko warhead i E3), **PRED** (podpowiedzi przewidziane z warheadu i E3),
+baseline'y bez uczenia (`baseline_nn_*`, `baseline_freq_*`), exact na linkerach spoza train (`*_exact_novel`) oraz przeciek test → train; tryb z podpowiedziami ze złotego linkera
+(ORACLE) jest w sekcji 2 jako górna granica. Wyłączysz to przez `HONEST_EVAL = False` w USTAWIENIACH `finetune.py` (`PRED_HINTS` wyłącza tylko PRED). Te same liczby
+(na tych samych przykładach) liczy ablacja, więc wynik z `finetune.py` jest porównywalny z wariantem `pretrained` z ablacji.
+
+Augmentacja SMILES w fine-tuningu (`training.finetune.augment_smiles`, **domyślnie wyłączona**: ablacja nie wykazała efektu na exact; wariant `augment` w ablacji pozwala ją porównać): `train_utils.AugmentedDataset` przy każdym pobraniu przykładu losuje notację SMILES
 warheadu i E3 (target i tokeny sterujące bez zmian; za długi wariant wraca do kanonicznego); batchowanie po długości używa długości kanonicznych.
 
 Uruchomienie (z korzenia): `python -m protac_link.training.pretrain`, potem `...finetune`. Parametry: `config.yaml → training`

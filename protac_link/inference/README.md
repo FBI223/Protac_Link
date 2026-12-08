@@ -35,6 +35,9 @@ a parametry wywołania nadpisują je (`--help` pokazuje wszystkie).
 | `cel_<X>`, `e3_<X>` | podmieniona klasa celu lub ligazy (test, czy model reaguje na te tokeny) |
 | grupy `typy` (cztery typy), `dlugosci` (±3), `cele`, `e3` | zestaw scenariuszy naraz; zamiana na klasę, którą przypadek już ma, jest pomijana |
 
+Tokeny `[E3_x]` i `[TGT_x]` są dodawane do zapytania tylko wtedy, gdy model był uczony z nimi (`data.finetune_conditioning.use_e3_token` / `use_target_token` w config.yaml;
+domyślnie wyłączone). Przy wyłączonych scenariusze `cel_<X>` i `e3_<X>` nie zmieniają wejścia, więc nie mają sensu. Scenariusz `auto` odpowiada trybowi AUTO z ablacji (główna ocena bez podpowiedzi).
+
 Domyślnie: `auto`, `dlugosc_typ`, `rozpietosc`, `pelne`, `typy`, `dlugosci`. Scenariusze podajesz po spacji (`--scenarios auto pelne typy`). Brakujące wartości przypadku (np. nieznana klasa celu) zastępują tokeny neutralne.
 
 ## Co jest w raporcie

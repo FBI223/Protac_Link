@@ -1,3 +1,19 @@
+STAN PO ABLACJI `full` (split target, 3 ziarna) I POPRAWKACH EWALUACJI
+
+Zrobione:
+- Tryby oceny AUTO (główny), PRED i ORACLE; AUTO top5; exact na linkerach nowych (spoza train); baseline'y bez podpowiedzi (baseline_nn, baseline_freq_auto); przeciek test -> train po podobieństwie warheadów (analysis/honest_eval.py, ablacja i prepare_finetune_data).
+- Dropout tokenów naprawiony: token_dropout_all (wszystkie tokeny neutralne naraz) + token_dropout (osobno). Poprzednio wejście bez wskazówek trafiało się w ok. 0,1% przykładów.
+- Tokeny [E3_x] i [TGT_x] wyłączone (config: finetune_conditioning), augmentacja SMILES wyłączona (zostaje wariant `augment` w ablacji do porównania).
+- Z poniższej listy zrobione: SA/PAINS, [SPAN_n], ocena AUTO, 3 ziarna, augmentacja (i decyzja o jej wyłączeniu), uproszczenie projektu (E3/TGT).
+
+Do zrobienia, w tej kolejności:
+1. `python -m protac_link.data.prepare_finetune_data`, potem ablacja z nowym RUN_TAG (np. "v2"). Sprawdzić: czy `AUTO exact` i `AUTO top5` biją `baseline_nn`; czy `AUTO exact na nowych` jest > 0; ile daje dropout (`no_dropout` vs baza).
+2. Przeciek: ok. 15% testu ma warhead z Tanimoto >= 0,7 w train. Jeśli to przeszkadza, zmienić split na `warhead_scaffold` albo grupowanie po podobieństwie (cel + warhead), albo raportować wynik na podzbiorze testu o niskim podobieństwie.
+3. Dane: patenty (PROTAC_PATENTDB) do fine-tuningu PRZED splitem, nie do pretreningu (przeciek analogów testowych warheadów). Tylko pewność high, grupy po celu lub rusztowaniu, bez duplikatów par.
+4. Dominacja kilku linkerów w train: ograniczyć liczbę wystąpień albo ważyć próbki.
+5. Klasyfikator podpowiedzi jest słaby (długość ±1 29%, typ 52%, rozpiętość ±1 31%); poprawić albo użyć retrieval (linkery z podobnych warheadów jako wskazówka).
+6. Rygor statystyczny: 5 ziaren, korekta Holma, strojenie LR dla scratch (1e-4, 6e-4), sprawdzenie STOP_RULE="fixed".
+
 Co z literatury warto wziąć
 
 Dynamiczna augmentacja SMILES w fine-tuningu. Link-INVENT losuje zapis SMILES tych samych par w każdej epoce, więc model widzi inny zapis tej samej cząsteczki. U nas fine-tuning ma ok. 25 tys. przykładów i tylko dropout tokenów. To najtańsza poprawa na mało danych. Pretraining ma teraz 1 stały losowy wariant na cząsteczkę.

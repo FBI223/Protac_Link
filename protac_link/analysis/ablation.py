@@ -3,20 +3,25 @@ Ablacja fine-tuningu: ile daje pretraining, tokeny sterujące i dropout tokenów
 `python -m protac_link.analysis.ablation` (z korzenia projektu); ustawienia w sekcji USTAWIENIA poniżej. Korzysta z
 training/finetune.py (trening), training/generation.py (ocena), config.yaml, tokenizer_bpe i modeli z pretrained_models/.
 
-Oceny: (1) z pełnymi tokenami (zgodność z [L_n], [LINK_x], [SPAN_n]) oraz (2) BEZ wskazówek (test_auto_*: wszystkie tokeny neutralne;
-mierzy poprawność, składalność i trafienie w linker z bazy). Ocena (2) jest potrzebna, żeby uczciwie ocenić dropout tokenów (no_dropout).
+Trzy tryby oceny (od najuczciwszego; szczegóły i uzasadnienie w analysis/honest_eval.py):
+  AUTO    BEZ wskazówek (test_auto_*: wszystkie tokeny neutralne)                           <- GŁÓWNY wynik raportu
+  PRED    podpowiedzi PRZEWIDZIANE z warheadu i E3 (test_pred_*), klasyfikator uczony tylko na train
+  ORACLE  podpowiedzi ze ZŁOTEGO linkera ([L_n] [LINK_x] [SPAN_n]; test_exact, all_ok...) = górna granica, a nie wynik generatora
+Dodatkowo: top-5 z beam search w trybie AUTO, exact na linkerach NOWYCH (spoza train: jedyna miara, czy model coś generuje, a nie
+wybiera z biblioteki), baseline'y bez podpowiedzi (baseline_nn = linker z najbardziej podobnej pary z train, baseline_freq_auto =
+najczęstszy linker) i przeciek test -> train liczony także po podobieństwie warheadów.
 
 Warianty (słownik VARIANTS; aktywne wybierasz w ACTIVE):
   pretrained        baza odniesienia: start z pretrenowanego modelu, wszystkie tokeny sterujące
   scratch           ten sam model BEZ pretreningu (losowe wagi); własny LR i więcej epok, żeby porównanie było uczciwe
-  baseline_freq     BEZ uczenia: najczęstszy linker z train o zadanej długości i typie (punkt odniesienia; jedno ziarno)
-  no_e3 / no_tgt    wejście bez tokenu [E3_x] / bez [TGT_x];  no_e3_tgt = oba naraz -> ile daje warunkowanie ligazą i celem
+  baseline_freq     BEZ uczenia, ale Z podpowiedziami: najczęstszy linker z train o zadanej długości, typie i rozpiętości (oracle)
+  baseline_freq_auto BEZ uczenia i BEZ podpowiedzi: najczęstszy linker z train
+  baseline_nn       BEZ uczenia i BEZ podpowiedzi: linker z najbardziej podobnej pary warhead+E3 z train (baseline do pobicia)
   no_len_type       bez [L_n] i [LINK_x]            -> ile daje kontrola długości i typu linkera
   no_span           bez [SPAN_n] (zostaje [L_n])    -> ile daje token rozpiętości (liczba wiązań między punktami przyłączenia)
   no_cond           bez żadnych tokenów sterujących -> model "czysty"
   no_dropout        w train tokeny zawsze jawne (bez [L_AUTO], [LINK_AUTO], [SPAN_AUTO], [E3_ANY], [TGT_ANY]) -> ile daje dropout tokenów
   augment           z losową notacją SMILES warheadu i E3 w treningu (augment_smiles; domyślnie wyłączona) -> porównanie z bazą bez augmentacji
-  no_augment        bez losowej notacji SMILES warheadu i E3 w treningu (training.finetune.augment_smiles) -> ile daje augmentacja
   pretrained_25pct / scratch_25pct / ..._10pct   krzywa uczenia: ile danych fine-tuningu wystarcza z pretreningiem i bez
 
 Ważne: poprawność względem warunków (zgodność z [L_n], [LINK_x] i [SPAN_n]) liczymy ZAWSZE względem PIERWOTNEGO wejścia testu, także
@@ -48,6 +53,8 @@ import torch
 from datasets import Dataset
 from transformers import set_seed
 
+from protac_link.analysis.honest_eval import (HintPredictor, NeighbourBaseline, leakage_lines, leakage_stats, pairs_from_inputs,
+                                              with_predicted_hints)
 from protac_link.analysis.stats import mean_sd, paired_bootstrap
 from protac_link.common.chem import canon, heavy_atoms
 from protac_link.common.config import abspath
@@ -55,6 +62,7 @@ from protac_link.common.protac_format import SPAN_MAX, linker_span, linker_type
 from protac_link.training import finetune as ft
 from protac_link.training.generation import (assemble_ok, build_prompts, check_sample, generate, pair_key, parse_input,
                                               parse_span, quality_means, random_subset, reference_sets)
+from protac_link.training.honest_generation import neutralize, novel_target_mask   # wspólne z finetune.py
 from protac_link.training.models import MODEL_CLASSES, get_model
 from protac_link.training.train_utils import (build_train_dataset, check_position_limits, free_memory, length_limits,
                                               load_tokenizer, make_preprocess, md_table, tokenize_dataset)
@@ -83,26 +91,26 @@ BASELINE = "pretrained"
 VARIANTS = {
     "pretrained":       dict(init="pretrained"),
     "scratch":          dict(init="scratch"),
-    "baseline_freq":    dict(init="baseline"),
-    "no_e3":            dict(init="pretrained", strip=["e3"]),
-    "no_tgt":           dict(init="pretrained", strip=["tgt"]),
-    "no_e3_tgt":        dict(init="pretrained", strip=["e3", "tgt"]),
+    "baseline_freq":    dict(init="baseline", kind="freq_hints"),     # z podpowiedziami (oracle)
+    "baseline_freq_auto": dict(init="baseline", kind="freq_auto"),    # bez podpowiedzi: najczęstszy linker
+    "baseline_nn":      dict(init="baseline", kind="nn"),             # bez podpowiedzi: linker najbardziej podobnej pary z train
     "no_len_type":      dict(init="pretrained", strip=["len", "type"]),
     "no_span":          dict(init="pretrained", strip=["span"]),
     "no_cond":          dict(init="pretrained", strip=["len", "type", "span", "e3", "tgt"]),
     "no_dropout":       dict(init="pretrained", no_dropout=True),
     "augment":          dict(init="pretrained", augment=True),        # augmentacja SMILES jest domyślnie wyłączona (ablacja: brak efektu)
-    "no_augment":       dict(init="pretrained", augment=False),
     "pretrained_25pct": dict(init="pretrained", frac=0.25),
     "scratch_25pct":    dict(init="scratch", frac=0.25),
     "pretrained_10pct": dict(init="pretrained", frac=0.10),
     "scratch_10pct":    dict(init="scratch", frac=0.10),
 }
-# Domyślnie bez wariantów, które po zmianach w config.yaml są tożsame z bazą: tokeny [E3_x]/[TGT_x] i augmentacja są wyłączone (no_e3, no_tgt,
-# no_e3_tgt, no_augment dałyby to samo co `pretrained`). Odwrotne pytanie ("czy ich dodanie coś daje?") wymaga włączenia flag w config.yaml.
-ACTIVE = [v for v in VARIANTS if v not in ("no_e3", "no_tgt", "no_e3_tgt", "no_augment")]   # baseline_freq liczy się raz, bez uczenia
+# Tokeny [E3_x]/[TGT_x] i augmentacja są domyślnie wyłączone w config.yaml, więc nie ma wariantów "bez nich" (byłyby tożsame z `pretrained`).
+# Pytanie odwrotne ("czy ich dodanie coś daje?") wymaga włączenia flag finetune_conditioning / augment_smiles w config.yaml.
+ACTIVE = list(VARIANTS)   # baseline_* liczą się raz, bez uczenia
 
 TEST_GEN_SAMPLES = None            # ile przykładów testu do oceny (None = wszystkie)
+TOPK = 5                           # beam search w trybie AUTO: czy złoty linker jest w top-k
+PRED_HINTS = True                  # tryb PRED: podpowiedzi przewidziane z warheadu i E3 (las losowy uczony na train)
 SAMPLE_PROMPTS = 100               # ile zapytań do próbkowania wielu linkerów (0 = pomiń)
 SAMPLES_PER_PROMPT = 5             # linkerów na zapytanie
 BOOTSTRAP = 2000                   # liczba powtórzeń bootstrapu
@@ -117,11 +125,11 @@ PER_EX_DIR = os.path.join(OUT_DIR, "per_example")
 
 FAMILY_RE = {"len": r"\[L_[A-Za-z0-9]+\]", "type": r"\[LINK_[A-Za-z]+\]", "span": r"\[SPAN_[A-Za-z0-9]+\]",
              "e3": r"\[E3_[A-Za-z0-9]+\]", "tgt": r"\[TGT_[A-Za-z_]+\]"}
-AUTO_KEYS = ("auto_valid", "auto_exact", "auto_all_ok")        # ocena na wejściach BEZ wskazówek (wszystkie tokeny neutralne)
-FLAG_KEYS = ("valid", "exact", "exact_any", "all_ok", "len_ok", "type_ok", "span_ok", "asm", "novel") + AUTO_KEYS
-NEUTRAL = [(r"\[L_\d+\]", "[L_AUTO]"), (r"\[LINK_[A-Z]+\]", "[LINK_AUTO]"), (r"\[SPAN_\d+\]", "[SPAN_AUTO]"),
-           (r"\[E3_[A-Z0-9]+\]", "[E3_ANY]"), (r"\[TGT_[A-Z0-9_]+\]", "[TGT_ANY]")]
-
+AUTO_KEYS = ("auto_valid", "auto_exact", "auto_all_ok", "auto_top5")   # ocena na wejściach BEZ wskazówek (wszystkie tokeny neutralne)
+PRED_KEYS = ("pred_valid", "pred_exact")                        # ocena z podpowiedziami PRZEWIDZIANYMI z warheadu i E3
+# exact liczony tylko na przykładach, których złotego linkera NIE ma w train (poza nimi NaN): miara prawdziwej generacji
+NOVEL_KEYS = ("exact_novel", "auto_exact_novel", "pred_exact_novel")
+FLAG_KEYS = ("valid", "exact", "exact_any", "all_ok", "len_ok", "type_ok", "span_ok", "asm", "novel") + AUTO_KEYS + PRED_KEYS + NOVEL_KEYS
 
 # ----------------------------------------------------------------------
 # Dane wariantu
@@ -130,13 +138,6 @@ def strip_families(inp, families):
     for fam in families:
         inp = re.sub(FAMILY_RE[fam], "", inp)
     return " ".join(inp.split())
-
-
-def neutralize(inp):
-    """Wejście z WSZYSTKIMI tokenami sterującymi zastąpionymi neutralnymi ([L_AUTO], [LINK_AUTO], [SPAN_AUTO], [E3_ANY], [TGT_ANY])."""
-    for pattern, repl in NEUTRAL:
-        inp = re.sub(pattern, repl, inp)
-    return inp
 
 
 def undo_dropout(inp, row):
@@ -181,10 +182,13 @@ def tokenize(rows, process_fn, name):
 # ----------------------------------------------------------------------
 # Flagi dla każdego przykładu testowego (podstawa testów istotności)
 # ----------------------------------------------------------------------
-def new_flags(n):
+def new_flags(n, novel_mask=None):
     flags = {k: np.full(n, np.nan) for k in FLAG_KEYS}
     for k in ("valid", "exact", "exact_any", "all_ok", "asm"):
         flags[k][:] = 0         # zapytanie bez wyniku (pominięte, niepoprawne) liczy się jako porażka
+    if novel_mask is not None:  # miary na nowych linkerach: 0 dla przykładów z nowym linkerem (porażka, gdy pominięty), NaN dla pozostałych
+        for k in NOVEL_KEYS:
+            flags[k][:] = np.where(novel_mask, 0.0, np.nan)
     return flags
 
 
@@ -205,20 +209,28 @@ def summarize(flags):
     return {f"test_{k}": 100.0 * float(np.nanmean(v)) if np.isfinite(v).any() else float("nan") for k, v in flags.items()}
 
 
-def evaluate(model, tokenizer, prompt_rows, check_rows, add_eos, max_in, train_linkers, auto_rows=None):
+def evaluate(model, tokenizer, prompt_rows, check_rows, add_eos, max_in, train_linkers, auto_rows=None, pred_rows=None):
     """Ocena na teście: generacja zachłanna (flagi na przykład) + próbkowanie wielu linkerów na zapytanie.
-    auto_rows: te same przykłady z neutralnymi tokenami (neutralize) - ocena BEZ wskazówek (test_auto_*); pomijana, gdy None."""
+    auto_rows: te same przykłady z neutralnymi tokenami (neutralize) - ocena BEZ wskazówek (test_auto_*); pomijana, gdy None.
+    pred_rows: te same przykłady z podpowiedziami PRZEWIDZIANYMI z warheadu i E3 (test_pred_*); pomijana, gdy None."""
     n_total = len(prompt_rows)
     prompts, keep = build_prompts(tokenizer, prompt_rows, add_eos, max_in)
     preds = [p[0] for p in generate(model, tokenizer, prompts, **ft.GEN_KW)]
-    flags = new_flags(n_total)
+    novel = novel_target_mask(check_rows, train_linkers)
+    flags = new_flags(n_total, novel)
     pair_refs, ceiling = reference_sets(check_rows)       # znane linkery dla każdej pary warhead+E3 (do exact_any i sufitu exact)
     checks = []
     for i, p in zip(keep, preds):
         inp, tgt = check_rows[i]
         checks.append(check_sample(inp, p, train_linkers))
         set_flags(flags, i, checks[-1], tgt, pair_refs.get(pair_key(inp), ()))
-    out = {**summarize(flags), "test_n": n_total, "test_dropped": n_total - len(keep), "test_exact_ceiling": 100.0 * ceiling}
+        if novel[i]:
+            flags["exact_novel"][i] = flags["exact"][i]
+    for mode_rows, key in ((auto_rows, "auto_exact_novel"), (pred_rows, "pred_exact_novel")):
+        if mode_rows is None:                                  # tryb nie był oceniany: brak wyniku, a nie 0%
+            flags[key][:] = np.nan
+    out = {**summarize(flags), "test_n": n_total, "test_dropped": n_total - len(keep), "test_exact_ceiling": 100.0 * ceiling,
+           "test_novel_targets": 100.0 * float(novel.mean())}
     out.update({f"test_{k}": v for k, v in quality_means(checks).items()})     # SA, elastyczność, donory H, PAINS
 
     if auto_rows is not None:
@@ -236,8 +248,28 @@ def evaluate(model, tokenizer, prompt_rows, check_rows, add_eos, max_in, train_l
             flags["auto_valid"][i] = c["valid"]
             flags["auto_all_ok"][i] = float(c["valid"] and c["asm"])
             flags["auto_exact"][i] = float(c["canon"] is not None and c["canon"] == canon(check_rows[i][1]))
-        out.update(summarize({k: flags[k] for k in AUTO_KEYS}))
+            if novel[i]:
+                flags["auto_exact_novel"][i] = flags["auto_exact"][i]
+        if TOPK > 1:       # beam search: czy złoty linker jest wśród TOPK propozycji (też bez wskazówek)
+            beams = generate(model, tokenizer, a_prompts, num_beams=TOPK, num_return=TOPK, **ft.GEN_KW)
+            for i, plist in zip(a_keep, beams):
+                flags["auto_top5"][i] = float(canon(check_rows[i][1]) in {canon(q) for q in plist})
+        out.update(summarize({k: flags[k] for k in AUTO_KEYS + ("auto_exact_novel",)}))
         out["test_auto_novel"] = 100.0 * float(np.mean([c["novel"] for c in a_checks if c["valid"]] or [0.0]))
+
+    if pred_rows is not None:
+        # Tryb PRED: podpowiedzi przewidziane z warheadu i E3 (nie ze złotego linkera), więc wynik jest realistyczny.
+        for k in PRED_KEYS:
+            flags[k][:] = 0
+        p_prompts, p_keep = build_prompts(tokenizer, pred_rows, add_eos, max_in)
+        p_preds = [p[0] for p in generate(model, tokenizer, p_prompts, **ft.GEN_KW)]
+        for i, p in zip(p_keep, p_preds):
+            c = check_sample(pred_rows[i][0], p, train_linkers)
+            flags["pred_valid"][i] = c["valid"]
+            flags["pred_exact"][i] = float(c["canon"] is not None and c["canon"] == canon(check_rows[i][1]))
+            if novel[i]:
+                flags["pred_exact_novel"][i] = flags["pred_exact"][i]
+        out.update(summarize({k: flags[k] for k in PRED_KEYS + ("pred_exact_novel",)}))
 
     if SAMPLE_PROMPTS > 0:
         # LOSOWA, stała dla wszystkich wariantów i ziaren próbka zapytań (wybierana po indeksie w teście, więc wariant z krótszymi
@@ -278,7 +310,44 @@ def best_ft_lr(model_type):
 # ----------------------------------------------------------------------
 # Punkt odniesienia bez uczenia
 # ----------------------------------------------------------------------
-def run_baseline(model_type, variant, run_name, train_linkers):
+def run_baseline_nohint(model_type, variant, run_name, train_linkers, kind):
+    """Baseline BEZ uczenia i BEZ podpowiedzi (porównywalny z trybem AUTO modelu): "freq_auto" = najczęstszy linker z train,
+    "nn" = linkery z najbardziej podobnych par warhead+E3 z train (top-TOPK różnych). Liczy te same flagi auto_* co model,
+    więc różnice względem bazy mają sparowane przedziały ufności. Wybiera z biblioteki train, więc exact na NOWYCH linkerach wynosi 0."""
+    tr, te = pd.read_csv(ft.DATA.train), pd.read_csv(ft.DATA.test)
+    if TEST_GEN_SAMPLES:
+        te = te.iloc[random_subset(len(te), TEST_GEN_SAMPLES)]
+    rows = list(zip(te["input"], te["target"]))
+    nb = NeighbourBaseline(tr["input"], tr["target"])
+    novel = novel_target_mask(rows, train_linkers)
+    flags = new_flags(len(te), novel)
+    for k in ("valid", "exact", "exact_any", "all_ok", "asm", "exact_novel", "pred_exact_novel"):
+        flags[k][:] = np.nan                       # bez podpowiedzi: brak ocen oracle i PRED (NaN, a nie 0%)
+    for k in AUTO_KEYS:
+        flags[k][:] = 0
+    for i, (inp, tgt) in enumerate(rows):
+        warhead, e3 = (x[0] for x in pairs_from_inputs([inp]))
+        top = nb.top_frequent(TOPK) if kind == "freq_auto" else nb.top(warhead, e3, TOPK)
+        if not top:
+            continue
+        c = check_sample(inp, top[0], train_linkers)
+        gold = canon(tgt)
+        flags["auto_valid"][i] = c["valid"]
+        flags["auto_all_ok"][i] = float(c["valid"] and c["asm"])
+        flags["auto_exact"][i] = float(gold is not None and top[0] == gold)
+        flags["auto_top5"][i] = float(gold is not None and gold in top)
+        if novel[i]:
+            flags["auto_exact_novel"][i] = flags["auto_exact"][i]
+    _, ceiling = reference_sets(rows)
+    result = {"run": run_name, "model": model_type, "variant": variant, "seed": 0, "n_test": len(te), **summarize(flags),
+              "test_exact_ceiling": 100.0 * ceiling, "test_novel_targets": 100.0 * float(novel.mean())}
+    np.savez_compressed(os.path.join(PER_EX_DIR, f"{run_name}.npz"), **flags)
+    with open(os.path.join(RESULTS_DIR, f"{run_name}.json"), "w") as f:
+        json.dump(result, f, indent=2)
+    print(json.dumps(result, indent=2))
+
+
+def run_baseline(model_type, variant, run_name, train_linkers, kind="freq_hints"):
     """Dla każdego przykładu testu zwraca najczęstszy linker z train o zadanej długości i typie (bez modelu, bez uczenia).
 
     Kandydaci są po kolei sprawdzani pod kątem możliwości podstawienia między warhead i E3 (do 50 najczęstszych), więc
@@ -289,7 +358,13 @@ def run_baseline(model_type, variant, run_name, train_linkers):
         te = te.iloc[random_subset(len(te), TEST_GEN_SAMPLES)]
     freq = Counter(c for c in map(canon, tr["target"]) if c is not None)
     cands = [(c, heavy_atoms(c), linker_type(c), linker_span(c)) for c, _ in freq.most_common()]
-    flags = new_flags(len(te))
+    rows_te = list(zip(te["input"], te["target"]))
+    if kind != "freq_hints":
+        return run_baseline_nohint(model_type, variant, run_name, train_linkers, kind)
+    novel = novel_target_mask(rows_te, train_linkers)
+    flags = new_flags(len(te), novel)
+    flags["auto_exact_novel"][:] = np.nan
+    flags["pred_exact_novel"][:] = np.nan          # to baseline oracle: nie ma oceny AUTO ani PRED
     pair_refs, ceiling = reference_sets(list(zip(te["input"], te["target"])))
     for i, (inp, tgt) in enumerate(zip(te["input"], te["target"])):
         length, ltype, warhead, e3 = parse_input(inp)
@@ -300,6 +375,8 @@ def run_baseline(model_type, variant, run_name, train_linkers):
             continue
         pick = next((c for c in pool[:50] if warhead and e3 and assemble_ok(warhead, e3, c)), pool[0])
         set_flags(flags, i, check_sample(inp, pick, train_linkers), tgt, pair_refs.get(pair_key(inp), ()))
+        if novel[i]:
+            flags["exact_novel"][i] = flags["exact"][i]
     result = {"run": run_name, "model": model_type, "variant": variant, "seed": 0, "n_test": len(te), **summarize(flags),
               "test_exact_ceiling": 100.0 * ceiling}
     np.savez_compressed(os.path.join(PER_EX_DIR, f"{run_name}.npz"), **flags)
@@ -309,12 +386,28 @@ def run_baseline(model_type, variant, run_name, train_linkers):
 
 
 # ----------------------------------------------------------------------
+# Przewidywane podpowiedzi (tryb PRED)
+# ----------------------------------------------------------------------
+_PREDICTOR = {}
+
+
+def get_hint_predictor():
+    """(klasyfikator podpowiedzi, jego trafność na teście); uczony raz na cały train i współdzielony przez przebiegi."""
+    if not _PREDICTOR:
+        tr, te = pd.read_csv(ft.DATA.train), pd.read_csv(ft.DATA.test)
+        hp = HintPredictor(tr)
+        _PREDICTOR.update(hp=hp, acc=hp.accuracy(te))
+        print("Klasyfikator podpowiedzi (test): " + ", ".join(f"{k}={v:.1f}" for k, v in _PREDICTOR["acc"].items()))
+    return _PREDICTOR["hp"], _PREDICTOR["acc"]
+
+
+# ----------------------------------------------------------------------
 # Jeden przebieg
 # ----------------------------------------------------------------------
 def run_one(run_cfg, variant, vcfg, seed, run_name, train_linkers):
     model_type, tok_type = run_cfg["type"], run_cfg["tokenizer"]
     if vcfg["init"] == "baseline":
-        run_baseline(model_type, variant, run_name, train_linkers)
+        run_baseline(model_type, variant, run_name, train_linkers, vcfg.get("kind", "freq_hints"))
         return
     set_seed(seed)
     scratch = vcfg["init"] == "scratch"
@@ -346,9 +439,15 @@ def run_one(run_cfg, variant, vcfg, seed, run_name, train_linkers):
             test_rows, test_check = [test_rows[j] for j in keep], [test_check[j] for j in keep]
         fams = vcfg.get("strip", [])
         auto_rows = [(strip_families(neutralize(i), fams), t) for i, t in test_check]   # oryginalne wejście testu, wszystkie tokeny neutralne
-        metrics, flags = evaluate(model, tokenizer, test_rows, test_check, add_eos, max_in, train_linkers, auto_rows)
+        pred_rows, pred_acc = None, {}
+        if PRED_HINTS:
+            hp, pred_acc = get_hint_predictor()
+            ph = hp.predict([i for i, _ in test_check])
+            pred_rows = [(strip_families(with_predicted_hints(i, L, T, S), fams), t) for (i, t), L, T, S
+                         in zip(test_check, ph["linker_len"], ph["linker_type"], ph["linker_span"])]
+        metrics, flags = evaluate(model, tokenizer, test_rows, test_check, add_eos, max_in, train_linkers, auto_rows, pred_rows)
         result = {"run": run_name, "model": model_type, "variant": variant, "seed": seed, "lr": lr,
-                  "n_train": len(train_ds), "run_tag": RUN_TAG, **info, **metrics}
+                  "n_train": len(train_ds), "run_tag": RUN_TAG, **info, **metrics, **pred_acc}
         np.savez_compressed(os.path.join(PER_EX_DIR, f"{run_name}.npz"), **flags)
         if SAVE_MODELS:
             trainer.save_model(os.path.join(OUT_DIR, "models", run_name))
@@ -369,9 +468,16 @@ LIMITATIONS = [
     "porównań) albo traktuj wyniki z p w pobliżu 0,05 jako wskazówki.",
     "- **Mało ziaren.** Przy 3 ziarnach odchylenie jest niepewne; przy decyzji o publikacji użyj 5 i więcej. "
     "Bootstrap uwzględnia zmienność przykładów testowych, nie zmienność inicjalizacji; patrz też odchylenie z ziaren.",
-    "- **Przeciek w splicie `pair`.** Linkery i cele z testu występują w train (93-94% / 99%), więc exact i all_ok są "
-    "zawyżone, a różnice między wariantami mogą być niedoszacowane. Powtórz ablację na splicie `linker` i `target` "
-    "(zmień `finetune_split.strategy`, uruchom `prepare_finetune_data.py`, `RECOMPUTE = True`).",
+    "- **Przeciek test -> train.** Sekcja \"Przeciek test -> train\" powyżej liczy go po napisach i po PODOBIEŃSTWIE warheadów. "
+    "Split `target` rozdziela cele białkowe, ale analogi warheadów z tej samej serii mogą być w train (podobny warhead "
+    "z Tanimoto >= 0,7 to ułamek testu podany w raporcie). Jeśli jest duży, użyj `warhead_scaffold` albo grupowania po "
+    "podobieństwie, a wynik na podzbiorze testu o niskim podobieństwie traktuj jako realistyczniejszy.",
+    "- **Linkery są wspólną biblioteką.** Większość linkerów z testu występuje w train, więc exact głównie mierzy wybór ze znanej "
+    "biblioteki. Miarą generacji jest exact na linkerach NOWYCH (kolumna `AUTO exact na nowych`), liczony tylko na przykładach z "
+    "linkerem spoza train; baseline'y wybierające z biblioteki mają tam z konstrukcji 0.",
+    "- **Podpowiedzi oracle nie są wynikiem generatora.** Tryb z podpowiedziami ze złotego linkera (exact, all_ok) mówi, jak dobrze model "
+    "dopasowuje się do znanych wymiarów. Głównym wynikiem jest AUTO; PRED (podpowiedzi przewidziane z warheadu i E3) to wynik "
+    "realistyczny, ograniczony trafnością klasyfikatora podpowiedzi (podana w tabeli).",
     "- **Jeden LR na wariant.** Scratch ma osobny LR i więcej epok, ale nie jest strojony; jeśli scratch jest bliski "
     "pretrained, sprawdź jeszcze 1e-4 i 6e-4 dla scratch, zanim uznasz, że pretraining nic nie daje.",
     "- **Metryki chemiczne są zastępcze.** Są SA, PAINS, udział wiązań rotowalnych i donory wodoru, ale nie ma oceny "
@@ -386,8 +492,15 @@ LIMITATIONS = [
     "i `RUN_TAG`, który nie miesza wyników ze starymi.",
     "- **Test nie służy do wyboru.** Wybór epoki (tylko `val_loss`) opiera się na walidacji; test jest użyty wyłącznie do raportu.",
 ]
+# Tabela 1 (GŁÓWNA): bez podpowiedzi. Tabela 2: podpowiedzi przewidziane. Tabela 3 (REPORT_METRICS): oracle, podpowiedzi ze złotego linkera.
+MAIN_METRICS = [("val_eval_loss", "val loss", 3), ("test_auto_exact", "AUTO exact %", 1), ("test_auto_top5", "AUTO top5 %", 1),
+                ("test_auto_exact_novel", "AUTO exact na nowych %", 1), ("test_auto_all_ok", "AUTO valid+skład. %", 1),
+                ("test_auto_novel", "AUTO novel %", 1), ("epochs_run", "epoki", 1)]
+PRED_METRICS = [("test_pred_exact", "PRED exact %", 1), ("test_pred_exact_novel", "PRED exact na nowych %", 1),
+                ("test_pred_valid", "PRED valid %", 1), ("pred_len_within1", "podp. długość ±1 %", 1),
+                ("pred_type_acc", "podp. typ %", 1), ("pred_span_within1", "podp. rozpiętość ±1 %", 1)]
 REPORT_METRICS = [("val_eval_loss", "val loss", 3), ("test_valid", "valid %", 1), ("test_exact", "exact %", 1),
-                  ("test_exact_any", "exact_any %", 1), ("test_len_ok", "len_ok %", 1), ("test_type_ok", "type_ok %", 1), ("test_span_ok", "span_ok %", 1),
+                  ("test_exact_novel", "exact na nowych %", 1), ("test_exact_any", "exact_any %", 1), ("test_len_ok", "len_ok %", 1), ("test_type_ok", "type_ok %", 1), ("test_span_ok", "span_ok %", 1),
                   ("test_all_ok", "all_ok %", 1), ("test_auto_all_ok", "AUTO valid+skład. %", 1), ("test_auto_exact", "AUTO exact %", 1),
                   ("test_novel", "novel %", 1), ("test_sa_mean", "SA", 2), ("test_pains", "PAINS %", 1), ("test_sample_all_ok", "sample_all_ok %", 1),
                   ("test_sample_distinct_ok", "distinct_ok", 2), ("epochs_run", "epoki", 1)]
@@ -403,12 +516,26 @@ def report_model(model, d):
     """Tekst raportu dla jednego modelu + wnioski + wiersze do summary.csv."""
     variants = [v for v in VARIANTS if v in set(d["variant"])]
     rows, summary = [], []
+    tables = {"main": MAIN_METRICS, "pred": PRED_METRICS, "oracle": REPORT_METRICS}
+    trows = {k: [] for k in tables}
     for v in variants:
         g = d[d["variant"] == v]
-        rows.append([v, len(g)] + [mean_sd(g[m].tolist(), dg) if m in g else "-" for m, _, dg in REPORT_METRICS])
+        for k, metrics in tables.items():
+            trows[k].append([v, len(g)] + [mean_sd(g[m].tolist(), dg) if m in g else "-" for m, _, dg in metrics])
         summary.append({"model": model, "variant": v, "n_seeds": len(g),
-                        **{m: float(g[m].mean()) for m, _, _ in REPORT_METRICS if m in g}})
-    text = [f"## Model: {model}", "", md_table(["wariant", "ziarna"] + [n for _, n, _ in REPORT_METRICS], rows), ""]
+                        **{m: float(g[m].mean()) for k in tables for m, _, _ in tables[k] if m in g}})
+    heads = lambda ms: ["wariant", "ziarna"] + [n for _, n, _ in ms]
+    text = [f"## Model: {model}", "",
+            "### 1. GŁÓWNY wynik: bez wskazówek (AUTO)", "",
+            "Model nie wie nic o linkerze (tokeny neutralne). `na nowych` = exact tylko na przykładach z linkerem spoza train "
+            "(miara prawdziwej generacji). Baseline'y `baseline_nn` i `baseline_freq_auto` są w tym samym trybie.", "",
+            md_table(heads(MAIN_METRICS), trows["main"]), "",
+            "### 2. Podpowiedzi PRZEWIDZIANE z warheadu i E3 (PRED)", "",
+            "Długość, typ i rozpiętość przewiduje las losowy uczony tylko na train; kolumny `podp.` to jego trafność na teście.", "",
+            md_table(heads(PRED_METRICS), trows["pred"]), "",
+            "### 3. ORACLE: podpowiedzi ze złotego linkera (górna granica, NIE wynik generatora)", "",
+            "Model dostaje długość, typ i rozpiętość prawdziwego linkera, więc `exact` i `all_ok` mierzą dopasowanie do znanych wymiarów.", "",
+            md_table(heads(REPORT_METRICS), trows["oracle"]), ""]
     conclusions = []
 
     if BASELINE in variants:   # różnice względem bazy: sparowany bootstrap po przykładach testowych
@@ -418,7 +545,7 @@ def report_model(model, d):
             # all_ok nie jest dla niego informatywne, dlatego wniosek o nim opieramy na exact
             verdict_key = "exact" if v == "baseline_freq" else "all_ok"
             cells = [v]
-            for key in ("all_ok", "exact", "valid", "auto_exact"):
+            for key in ("auto_exact", "auto_top5", "auto_exact_novel", "pred_exact", "exact", "all_ok"):
                 a, b = per_example(d, v, key), per_example(d, BASELINE, key)
                 if v == "baseline_freq" and key == "all_ok":      # spełnione z konstrukcji: różnica nic nie mówi
                     cells.append("n/d (z konstrukcji)")
@@ -428,24 +555,28 @@ def report_model(model, d):
                     continue
                 mean, lo, hi, p = paired_bootstrap(a, b, BOOTSTRAP)
                 cells.append(f"{mean:+.1f} [{lo:+.1f}; {hi:+.1f}] " + (f"p<{1 / BOOTSTRAP:.4f}" if p < 1 / BOOTSTRAP else f"p={p:.3f}"))
-                if key in (verdict_key, "auto_exact"):
+                if key in (verdict_key, "auto_exact", "auto_exact_novel", "pred_exact"):
                     verdict = ("istotnie " + ("LEPSZY" if mean > 0 else "GORSZY") + " od bazy") if np.isfinite(p) and p < 0.05 \
                         else "nie różni się istotnie od bazy"
-                    where = "(wejście BEZ wskazówek, tokeny neutralne) " if key == "auto_exact" else ""
+                    where = {"auto_exact": "(wejście BEZ wskazówek, tokeny neutralne) ", "pred_exact": "(podpowiedzi PRZEWIDZIANE) ",
+                             "auto_exact_novel": "(BEZ wskazówek, tylko linkery spoza train) "}.get(key, "")
                     conclusions.append(f"- {model}: wariant **{v}** {verdict} pod względem {key} {where}"
                                        f"({mean:+.1f} pp, 95% CI [{lo:+.1f}; {hi:+.1f}], p={p:.3f}).")
             diff_rows.append(cells)
         text += [f"### Różnice względem `{BASELINE}` (punkty procentowe, 95% CI, sparowany bootstrap)", "",
-                 md_table(["wariant", "all_ok", "exact", "valid", "AUTO exact"], diff_rows), "",
+                 md_table(["wariant", "AUTO exact", "AUTO top5", "AUTO exact na nowych", "PRED exact", "exact (oracle)", "all_ok (oracle)"],
+                          diff_rows), "",
                  "> Przedziały ufności (bootstrap po przykładach testowych) uwzględniają tylko zmienność przykładów testu, "
                  "**nie** zmienność ziaren (inicjalizacji i kolejności danych). Przy kilku ziarnach oceniaj różnicę razem z "
                  "odchyleniem standardowym z tabeli powyżej.",
                  ">",
-                 "> `AUTO exact` = trafienie w linker z bazy, gdy wszystkie tokeny sterujące są neutralne ([L_AUTO] itd.); tylko ta ocena pokazuje "
-                 "wartość dropoutu tokenów, bo test z pełnymi tokenami go nie sprawdza.",
+                 "> `AUTO exact` = trafienie w linker z bazy, gdy wszystkie tokeny sterujące są neutralne ([L_AUTO] itd.): GŁÓWNA miara; tylko ona "
+                 "pokazuje wartość dropoutu tokenów, bo test z pełnymi tokenami go nie sprawdza. `na nowych` = tylko przykłady z linkerem "
+                 "spoza train. `exact (oracle)` i `all_ok (oracle)` korzystają z podpowiedzi ze złotego linkera.",
                  ">",
-                 "> `baseline_freq` (bez uczenia) wybiera najczęstszy linker z train o zadanej długości, typie i rozpiętości, więc spełnia "
-                 "`len_ok`, `type_ok` i `span_ok` z konstrukcji; dlatego jest oceniany po `exact`, a nie po `all_ok`.", ""]
+                 "> `baseline_freq` (bez uczenia, Z podpowiedziami) wybiera najczęstszy linker z train o zadanej długości, typie i rozpiętości, więc "
+                 "spełnia `len_ok`, `type_ok` i `span_ok` z konstrukcji; dlatego jest oceniany po `exact`, a nie po `all_ok`. "
+                 "`baseline_nn` i `baseline_freq_auto` działają BEZ podpowiedzi i są właściwymi punktami odniesienia dla AUTO.", ""]
 
     curve = []   # krzywa uczenia
     for init in ("pretrained", "scratch"):
@@ -458,6 +589,19 @@ def report_model(model, d):
         text += ["### Krzywa uczenia: ile danych fine-tuningu potrzeba", "",
                  md_table(["start", "dane", "n train", "all_ok %", "exact %", "val loss"], curve), ""]
     return text, conclusions, summary
+
+
+def leakage_section():
+    """Sekcja raportu: przeciek test -> train po napisach i po podobieństwie warheadów (Tanimoto)."""
+    try:
+        tr, va, te = (pd.read_csv(p) for p in (ft.DATA.train, ft.DATA.val, ft.DATA.test))
+        lines = leakage_lines(leakage_stats(tr, te), "test") + leakage_lines(leakage_stats(tr, va), "val")
+    except Exception as e:                                          # raport ma powstać także bez plików danych
+        return [f"## Przeciek test -> train: nie policzono ({e})", ""]
+    return ["## Przeciek test -> train (po napisach i po podobieństwie warheadów)", "", "```"] + lines + ["```", "",
+            "Wysoki udział podobnych warheadów (Tanimoto >= 0,7) oznacza, że split po celu nie jest w pełni zimny: analogi z tej samej "
+            "serii są w train. Wysoki udział linkerów z testu obecnych w train oznacza, że exact mierzy głównie wybór ze znanej "
+            "biblioteki (patrz miary `na nowych`).", ""]
 
 
 def build_report():
@@ -476,6 +620,7 @@ def build_report():
             f"standardowe z ziaren. Zgodność z warunkami ([L_n], [LINK_x], [SPAN_n]) liczona względem PIERWOTNEGO wejścia testu.",
             f"Reguła zatrzymania: {', '.join(rule_txt.get(r, r) for r in rules)}"
             + (f"; etykieta przebiegu: `{RUN_TAG}`." if RUN_TAG else "."), ""]
+    text += leakage_section()
     conclusions, summary = [], []
     for model in sorted(df["model"].unique()):
         t, c, s = report_model(model, df[df["model"] == model])
