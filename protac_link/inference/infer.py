@@ -64,9 +64,9 @@ N_CASES = 6                   # ile przypadków z testu (po jednym na klasę cel
 TARGET_CLASS_FILTER = None    # np. "KINASE": tylko przypadki z tą klasą celu
 SCENARIOS = ["auto", "dlugosc_typ", "rozpietosc", "pelne", "typy", "dlugosci"]
 SAMPLES = 4                   # ile wyników pokazać na scenariusz: 1 zachłanny + (SAMPLES-1) próbkowanych
-CANDIDATES = 32               # wielkość puli kandydatów na scenariusz (1 zachłanny + próbkowane) do filtra i rankingu; 1 = bez rankingu
+CANDIDATES = 50               # (50: ustawienie sprawdzone w analysis/generation_compare.py) wielkość puli kandydatów na scenariusz (1 zachłanny + próbkowane) do filtra i rankingu; 1 = bez rankingu
 SA_MAX = 4.0                  # filtr: linker z SA score powyżej tej wartości odpada (typowe linkery PROTAC mają SA ok. 2)
-RANK_TOP = 5                  # ile najlepszych kandydatów po filtrze pokazać w rankingu
+RANK_TOP = 10                 # (10 jak w generation_compare) ile najlepszych kandydatów po filtrze pokazać w rankingu
 TEMPERATURE = 1.0             # temperatura próbkowania (wyższa = bardziej różnorodnie, ale więcej błędów)
 TOP_P = 0.95
 SEED = 0
