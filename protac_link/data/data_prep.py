@@ -41,6 +41,7 @@ MIN_MOL_ATOMS = _CFG.get("min_mol_atoms", 25)              # min. liczba ciężk
 MIN_ANCHOR_ATOMS = _CFG.get("min_anchor_atoms", 8)         # min. rozmiar kotwicy
 MIN_LINKER_ATOMS = _CFG.get("min_linker_atoms", 4)
 MAX_LINKER_ATOMS = _CFG.get("max_linker_atoms", 30)
+TOKEN_DROPOUT_ALL = float(_CFG.get("token_dropout_all", 0.25))   # ułamek wierszy, w których WSZYSTKIE tokeny są neutralne naraz
 TOKEN_DROPOUT = float(_CFG.get("token_dropout", 0.1))          # ułamek wierszy z [LINK_AUTO] i (osobno) z [L_AUTO]: model uczy się też bez wskazania
 EXCLUDE = _CFG.get("exclude", "none")                          # none | exact | like: wykluczanie PROTAC-ów z baz z ChEMBL (flaga --exclude nadpisuje)
 TYPE_WEIGHTS = {k: float(v) for k, v in (_CFG.get("linker_type_weights") or {}).items()}   # waga typu linkera: > 1 = więcej wariantów SMILES cięcia, < 1 = losowo pomijane cięcia
@@ -93,9 +94,12 @@ def slice_molecule(smiles):
         variants = [[Chem.MolToSmiles(a) for a in anchors]]
         variants += [[Chem.MolToSmiles(a, canonical=False, doRandom=True) for a in anchors] for _ in range(NUM_AUG + n_extra)]
         for a1, a2 in dict.fromkeys(map(tuple, variants)):  # bez duplikatów
-            link = "AUTO" if random.random() < TOKEN_DROPOUT else link_cls
-            length_token = "AUTO" if random.random() < TOKEN_DROPOUT else None
-            span_token = "AUTO" if random.random() < TOKEN_DROPOUT else span
+            if random.random() < TOKEN_DROPOUT_ALL:
+                link, length_token, span_token = "AUTO", "AUTO", "AUTO"
+            else:
+                link = "AUTO" if random.random() < TOKEN_DROPOUT else link_cls
+                length_token = "AUTO" if random.random() < TOKEN_DROPOUT else None
+                span_token = "AUTO" if random.random() < TOKEN_DROPOUT else span
             rows.append(build_input(length, a1, a2, link_type=link, length_token=length_token, span=span_token) + f",{target}\n")
         accepted += 1
     return rows

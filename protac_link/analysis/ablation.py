@@ -15,6 +15,7 @@ Warianty (słownik VARIANTS; aktywne wybierasz w ACTIVE):
   no_span           bez [SPAN_n] (zostaje [L_n])    -> ile daje token rozpiętości (liczba wiązań między punktami przyłączenia)
   no_cond           bez żadnych tokenów sterujących -> model "czysty"
   no_dropout        w train tokeny zawsze jawne (bez [L_AUTO], [LINK_AUTO], [SPAN_AUTO], [E3_ANY], [TGT_ANY]) -> ile daje dropout tokenów
+  augment           z losową notacją SMILES warheadu i E3 w treningu (augment_smiles; domyślnie wyłączona) -> porównanie z bazą bez augmentacji
   no_augment        bez losowej notacji SMILES warheadu i E3 w treningu (training.finetune.augment_smiles) -> ile daje augmentacja
   pretrained_25pct / scratch_25pct / ..._10pct   krzywa uczenia: ile danych fine-tuningu wystarcza z pretreningiem i bez
 
@@ -90,13 +91,16 @@ VARIANTS = {
     "no_span":          dict(init="pretrained", strip=["span"]),
     "no_cond":          dict(init="pretrained", strip=["len", "type", "span", "e3", "tgt"]),
     "no_dropout":       dict(init="pretrained", no_dropout=True),
+    "augment":          dict(init="pretrained", augment=True),        # augmentacja SMILES jest domyślnie wyłączona (ablacja: brak efektu)
     "no_augment":       dict(init="pretrained", augment=False),
     "pretrained_25pct": dict(init="pretrained", frac=0.25),
     "scratch_25pct":    dict(init="scratch", frac=0.25),
     "pretrained_10pct": dict(init="pretrained", frac=0.10),
     "scratch_10pct":    dict(init="scratch", frac=0.10),
 }
-ACTIVE = list(VARIANTS)            # pełna ablacja: wszystkie warianty (15; baseline_freq liczy się raz, bez uczenia); skróć listę, żeby policzyć mniej
+# Domyślnie bez wariantów, które po zmianach w config.yaml są tożsame z bazą: tokeny [E3_x]/[TGT_x] i augmentacja są wyłączone (no_e3, no_tgt,
+# no_e3_tgt, no_augment dałyby to samo co `pretrained`). Odwrotne pytanie ("czy ich dodanie coś daje?") wymaga włączenia flag w config.yaml.
+ACTIVE = [v for v in VARIANTS if v not in ("no_e3", "no_tgt", "no_e3_tgt", "no_augment")]   # baseline_freq liczy się raz, bez uczenia
 
 TEST_GEN_SAMPLES = None            # ile przykładów testu do oceny (None = wszystkie)
 SAMPLE_PROMPTS = 100               # ile zapytań do próbkowania wielu linkerów (0 = pomiń)

@@ -12,8 +12,11 @@ data:
   min_anchor_atoms: 8           # min. rozmiar kotwicy (warhead / ligand E3)
   min_linker_atoms: 4           # w bazach PROTAC najkrótszy linker ma 4 atomy; krótsze to 15%+ pretreningu bez odpowiednika w zadaniu
   max_linker_atoms: 30          # obowiązuje też w fine-tuningu (linkery spoza zakresu są odrzucane)
-  token_dropout: 0.1            # ułamek przykładów, w których KAŻDY token sterujący ([L_n], [LINK_x], [SPAN_n], [E3_x], [TGT_x]) jest
-                                # zastępowany wariantem AUTO/ANY (pretraining i train fine-tuningu); model uczy się też wejścia bez wskazówek
+  token_dropout: 0.1            # prawdopodobieństwo, że POJEDYNCZY token sterujący ([L_n], [LINK_x], [SPAN_n]) jest zastąpiony AUTO (niezależnie od pozostałych);
+                                # uczy wejść z CZĘŚCIĄ wskazówek (np. tylko długość)
+  token_dropout_all: 0.25       # prawdopodobieństwo, że w przykładzie WSZYSTKIE tokeny sterujące są neutralne naraz ([L_AUTO] [LINK_AUTO] [SPAN_AUTO]).
+                                # Wcześniej było tylko niezależne losowanie: wejście bez żadnej wskazówki trafiało się w ~0,001-0,01% przykładów,
+                                # więc tryb AUTO (ocena bez wskazówek) był dla modelu nowością i dropout nic nie dawał.
   # Wagi typów linkera w pretreningu (data_prep). Waga < 1 = tyle cięć danego typu zostaje (reszta losowo odrzucona).
   # Waga > 1 = (waga - 1) dodatkowych losowych zapisów SMILES kotwic tego samego cięcia, więc to NIE jest dokładny mnożnik liczby wierszy:
   # przy num_augmentations = 1 wiersze na cięcie rosną z 2 do 2 + (waga - 1), czyli PEG 6 daje ok. 3,5x, ALKYL 2 daje 1,5x.
@@ -57,7 +60,12 @@ data:
   #   [L_n] = liczba atomów linkera, [SPAN_n] = liczba wiązań między punktami przyłączenia (efektywna długość: linker z pierścieniem
   #   ma mało atomów, a dużą rozpiętość, albo odwrotnie); [L_n]/[LINK_x]/[SPAN_n] są też w pretreningu, [E3_x] i [TGT_x] tylko w
   #   fine-tuningu (ogólna chemia nie ma ligandów E3 ani celów)
+  # Wynik ablacji (split target, 3 ziarna): tokeny [E3_x] i [TGT_x] nie zmieniają exact (33,3-33,5% vs 33,0%), więc domyślnie są wyłączone.
+  # Pretraining ich nie zawiera (są tylko w fine-tuningu), więc ich usunięcie NIE wymaga nowego pretreningu ani tokenizera: tokeny zostają
+  # w słowniku jako nieużywane. Włączenie ich z powrotem = true + ponowne prepare_finetune_data.py.
   finetune_conditioning:
+    use_e3_token: false
+    use_target_token: false
     min_token_count: 30         # kategoria rzadsza niż tyle -> [LINK_AUTO] / [E3_OTHER] / [TGT_OTHER]
 
 training:
@@ -102,7 +110,7 @@ training:
     patience: 5                   # epoki bez poprawy val loss, po których early stopping kończy trening
     warmup_ratio: 0.05
     weight_decay: 0.01
-    augment_smiles: true          # w każdej epoce warhead i E3 w wejściu mają losową notację SMILES (target kanoniczny; val/test bez zmian)
+    augment_smiles: false         # w każdej epoce warhead i E3 w wejściu mają losową notację SMILES (target kanoniczny; val/test bez zmian)
 
 # Tokenizer BPE (tokenization/build_tokenizers.py)
 tokenizer:

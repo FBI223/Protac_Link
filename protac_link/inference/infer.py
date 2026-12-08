@@ -230,8 +230,11 @@ def scenario_input(case, name):
     for fam, table in (("link", LINK_TOKENS), ("e3", E3_TOKENS), ("tgt", TGT_TOKENS)):
         if s[fam] not in table:
             raise SystemExit(f"Scenariusz '{name}': nieznana wartość {s[fam]} (dostępne: {list(table)})")
+    cond_cfg = load_config()["data"].get("finetune_conditioning", {})      # model uczony bez [E3_x] / [TGT_x] nie dostaje ich też w zapytaniu
     inp = build_input(s["length"] if s["length"] != "AUTO" else 0, case["warhead"], case["e3"], link_type=s["link"],
-                      e3_cls=s["e3"], length_token="AUTO" if s["length"] == "AUTO" else None, tgt_cls=s["tgt"], span=s["span"])
+                      e3_cls=s["e3"] if cond_cfg.get("use_e3_token", False) else None,
+                      length_token="AUTO" if s["length"] == "AUTO" else None,
+                      tgt_cls=s["tgt"] if cond_cfg.get("use_target_token", False) else None, span=s["span"])
     return inp, desc
 
 

@@ -310,23 +310,36 @@ def merge_rare_categories(final, min_count):
             print(f"rzadsze niż {min_count}: {col} {rare} -> {fallback}")
 
 
-def build_inputs(final, p_drop, seed):
-    """Wejścia modeli. Dropout tokenów tylko w train: model uczy się też wariantu 'bez wskazania'."""
+def build_inputs(final, p_drop, seed, p_all=0.0, use_e3=False, use_tgt=False):
+    """
+    Wejścia modeli. Dropout tokenów tylko w train, dwa mechanizmy:
+      p_all  - z tym prawdopodobieństwem WSZYSTKIE tokeny sterujące są neutralne naraz (wejście bez żadnej wskazówki, jak w trybie AUTO);
+      p_drop - w pozostałych przykładach każdy token osobno z tym prawdopodobieństwem (wejścia z częścią wskazówek).
+    Samo niezależne losowanie nie wystarczało: wejście całkiem bez wskazówek trafiało się w ok. p_drop^3 przykładów.
+    use_e3 / use_tgt: czy w ogóle dawać tokeny [E3_x] / [TGT_x] (domyślnie nie; ablacja pokazała, że nic nie wnoszą).
+    """
     rng = np.random.default_rng(seed)
     inputs = []                      # wejścia modelu w kolejności wierszy tabeli
     for r in final.itertuples(index=False):
-        link, e3, tgt, length, span = r.linker_type, r.e3_class, r.warhead_type, None, r.linker_span
+        link, length, span = r.linker_type, None, r.linker_span
+        e3 = r.e3_class if use_e3 else None
+        tgt = r.warhead_type if use_tgt else None
         if r.split == "train":          # val i test zostają z pełnymi tokenami, żeby ocena była porównywalna
-            if rng.random() < p_drop:
-                link = "AUTO"
-            if rng.random() < p_drop:
-                e3 = "ANY"
-            if rng.random() < p_drop:
-                tgt = "ANY"
-            if rng.random() < p_drop:
-                length = "AUTO"
-            if rng.random() < p_drop:
-                span = "AUTO"
+            if rng.random() < p_all:
+                link, length, span = "AUTO", "AUTO", "AUTO"
+                e3 = "ANY" if use_e3 else None
+                tgt = "ANY" if use_tgt else None
+            else:
+                if rng.random() < p_drop:
+                    link = "AUTO"
+                if use_e3 and rng.random() < p_drop:
+                    e3 = "ANY"
+                if use_tgt and rng.random() < p_drop:
+                    tgt = "ANY"
+                if rng.random() < p_drop:
+                    length = "AUTO"
+                if rng.random() < p_drop:
+                    span = "AUTO"
         inputs.append(build_input(r.linker_len, r.warhead, r.e3, link, e3, length, tgt, span))
     return inputs
 
@@ -364,7 +377,8 @@ def main():
         raise ValueError(f"finetune_split.strategy musi być jednym z: {ALL_STRATEGIES}")
 
     cond = d.get("finetune_conditioning", {})
-    p_drop = float(d.get("token_dropout", 0.1))     # jedno prawdopodobieństwo dla każdego tokenu sterującego (tak samo jak w pretrainingu)
+    p_drop = float(d.get("token_dropout", 0.1))     # dropout pojedynczego tokenu sterującego
+    p_all = float(d.get("token_dropout_all", 0.25))  # dropout WSZYSTKICH tokenów naraz (wejście bez wskazówek)
 
     # 1) wczytanie, filtry i deduplikacja baz  2) klucze splitu  3) rzadkie kategorie  4) split  5) tokeny wejścia  6) zapis
     rows = load_rows([abspath(p) for p in d["datasets"]], d.get("min_linker_atoms", 4), d.get("max_linker_atoms", 30))
@@ -393,7 +407,8 @@ def main():
             print(f"\n!!! UWAGA: zbiór {name} ma tylko {got} wierszy (cel ok. {want:.0f}). Grupy dla strategii '{strategy}' "
                   f"są za duże lub za nieliczne. Zmniejsz val/test_fraction, wybierz inną strategię albo wskaż grupy "
                   f"jawnie (finetune_split.{name}_groups).")
-    final["input"] = build_inputs(final, p_drop, seed)           # składamy wejście modelu (tokeny + warhead <SEP> E3)
+    final["input"] = build_inputs(final, p_drop, seed, p_all, bool(cond.get("use_e3_token", False)),
+                                 bool(cond.get("use_target_token", False)))           # składamy wejście modelu (tokeny + warhead <SEP> E3)
 
     # --- zapis ---
     os.makedirs(os.path.dirname(out_file), exist_ok=True)
