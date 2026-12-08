@@ -39,11 +39,17 @@ Domyślnie: `auto`, `dlugosc_typ`, `rozpietosc`, `pelne`, `typy`, `dlugosci`. Sc
 
 ## Co jest w raporcie
 
-- Dla każdego przypadku: wejście (warhead, E3, wzorcowy linker z bazy, jeśli jest) i karty z wygenerowanymi liniowymi
-  PROTAC-ami, kolorowanymi rolami (warhead niebieski, linker pomarańczowy, ligand E3 zielony).
-- Znaczniki zgodności: ✓ / ✗ / – dla poprawności, długości `[L_n]`, typu `[LINK_x]`, rozpiętości `[SPAN_n]` i możliwości złożenia PROTAC-a.
-- Zbiorcze porównanie scenariuszy (`scenario_summary.png`): jak często model spełnia zadane warunki.
-- **Ranking po filtrze jakości** pod kartami każdego scenariusza (pole `ranked` w `results.json`, wiersze `kind = ranked` w `results.csv`).
+`report.html` (samodzielny plik, obrazy wbudowane) ma trzy części i pasek nawigacji u góry:
+
+1. **Jak czytać raport**: czym są warhead, linker i ligand E3 (schemat), objaśnienie pięciu tokenów sterujących, tabela scenariuszy użytych w przebiegu,
+   różnica między wynikiem zachłannym (greedy), próbkami, pulą i rankingiem, znaczenie znaczków ✓ / ✗ / – oraz filtra jakości (PAINS, SA).
+2. **Podsumowanie scenariuszy**: kilka zdań wniosków wyliczonych automatycznie, wykres `scenario_summary.png` (cztery panele z opisem:
+   poprawność, zgodność z tokenami, nowość, skuteczność filtra) i tabela z opisami kolumn w podpowiedziach.
+3. **Przypadki**: dla każdego wejście (warhead, ligand E3, linker i PROTAC z bazy), tabela przeglądowa scenariuszy i szczegóły każdego scenariusza:
+   tokeny z objaśnieniem po polsku, wynik greedy, ranking po filtrze jakości i rozwijana lista próbek.
+
+`cases/<id>.png` to ten sam przypadek jako jeden rysunek (wejście, a pod nim wyniki scenariuszy, z tokenami, opisem i werdyktem).
+Zielona ramka lub tytuł = wynik spełnia podane warunki, czerwona = nie. Przy dużej liczbie przypadków plik HTML rośnie (kilkanaście MB).
 
 ## Filtr i ranking kandydatów
 
