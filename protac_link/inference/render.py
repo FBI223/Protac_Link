@@ -6,13 +6,18 @@ Nie potrzebuje modelu ani torcha, więc można przerysować gotowy wynik bez pon
     python -m protac_link.inference.render inference_runs/<nazwa>    # wskazany przebieg
 
 Wyniki w katalogu przebiegu:
-  report.html          samodzielny raport (obrazy wbudowane), układ:
-                         1. Jak czytać raport  (co to warhead / linker / ligand E3, tokeny, scenariusze, greedy / próbki / pula / ranking,
-                                                znaczki ✓ ✗ –, filtr jakości PAINS i SA)
-                         2. Podsumowanie scenariuszy (wykres z objaśnieniem + tabela)
-                         3. Przypadki: dla każdego dane wejściowe, tabela scenariuszy i szczegóły każdego scenariusza
-  cases/<id>.png       jeden rysunek na przypadek: wejście (warhead, ligand E3, linker z bazy) i wynik każdego scenariusza
-  scenario_summary.png cztery panele: poprawność, zgodność z tokenami, nowość, skuteczność filtra jakości
+  report.html          samodzielny raport (obrazy wbudowane), układ (raport ma uczyć: można go czytać od góry do dołu bez znajomości projektu):
+                         1. Mini-wykład: zadanie, wejście i wyjście modelu, tokeny sterujące (tabela z wartościami), jak model powstał
+                            (pretraining -> fine-tuning, dane, dropout tokenów), tryby AUTO i ORACLE, jak model generuje (greedy / próbkowanie / pula /
+                            filtr / ranking), wyniki modelu z oceny na całym zbiorze testowym, co zmieniliśmy w projekcie
+                         2. Testy z inferencją: każdy test ma pytanie, metodę, oczekiwanie, wynik policzony z tego przebiegu i wniosek
+                            T1 bez wskazówek | T2 długość, typ, rozpiętość | T3 ORACLE | T4 geometria 3D | T5 potencja | T6 nowość i temperatura
+                         3. Przypadki: dla każdego dane wejściowe, tabela scenariuszy i szczegóły scenariuszy (z zmierzoną geometrią linkerów)
+                         4. Ograniczenia i słownik znaczków
+  cases/<id>.png       jeden rysunek na przypadek: wejście (warhead, ligand E3, linker z bazy) i wynik kluczowych scenariuszy
+  scenario_summary.png cztery panele: poprawność, zgodność z tokenami, nowość, skuteczność filtra jakości (scenariusze wymiarów linkera)
+  geometry_test.png    test T4: trafienie w żądaną geometrię z żądaniem i bez (linia bazowa = scenariusz auto)
+  temperature_test.png test T6: ile różnych sensownych i nowych linkerów daje beam search i próbkowanie w różnych temperaturach
   scenario_summary.csv te same liczby w tabeli
 
 Kolory na wszystkich rysunkach: warhead = niebieski, linker = pomarańczowy, ligand E3 = turkusowy (patrz visualization/molecules.py).
@@ -36,9 +41,11 @@ import pandas as pd  # noqa: E402
 from matplotlib.patches import Patch  # noqa: E402
 
 from protac_link.common.config import abspath  # noqa: E402
+from protac_link.inference import report_sections as RS  # noqa: E402
 from protac_link.visualization.molecules import (ROLE_HEX, ROLE_LABEL, draw_fragment, draw_protac,  # noqa: E402
                                                  role_legend_html)
 
+RANK_SHOW = 4        # ile pozycji rankingu rysować w HTML (results.json ma pełny ranking; więcej kart = dużo cięższy plik)
 BLUE, ORANGE, TEAL = ROLE_HEX["warhead"], ROLE_HEX["linker"], ROLE_HEX["e3"]
 INK, INK2, GRID, GREEN, RED = "#191919", "#555555", "#e3e3e3", "#0a7d2c", "#c0282a"
 
@@ -50,9 +57,14 @@ TYPE_HELP = {"PEG": "zawiera jednostkę glikolu etylenowego -CH2CH2O- (elastyczn
              "CYCLIC": "zawiera pierścień (np. piperazyna, fenyl, triazol), bez łańcucha PEG/alkilowego (sztywniejszy)",
              "LINEAR": "pozostałe łańcuchy: amidy, aminy, alkiny, krótkie odcinki (bez pierścienia)"}
 TOKEN_FAMILY = {"L": ("Długość linkera", "l"), "LINK": ("Typ linkera", "k"), "SPAN": ("Rozpiętość linkera", "s"),
-                "E3": ("Klasa ligazy E3", "e"), "TGT": ("Klasa białka docelowego", "t")}
-NEUTRAL = {"AUTO", "ANY"}                                  # wartości „bez wskazówki”
-TOKEN_RE = re.compile(r"\[(L|LINK|SPAN|E3|TGT)_([A-Z0-9_]+)\]")
+                "E3": ("Klasa ligazy E3", "e"), "TGT": ("Klasa białka docelowego", "t"), "POTENCY": ("Potencja degradacji", "p"),
+                "DIST": ("Odległość końców linkera (3D)", "d"), "ANG": ("Kąt wyjść z linkera (3D)", "a"), "SHAPE": ("Kształt linkera (3D)", "h")}
+NEUTRAL = {"AUTO", "ANY", "UNK"}                           # wartości „bez wskazówki”
+TOKEN_RE = re.compile(r"\[(L|LINK|SPAN|E3|TGT|POTENCY|DIST|ANG|SHAPE)_([A-Z0-9_]+)\]")
+ANG_TEXT = {"1": "kąt najmniejszy: końce zawinięte ku sobie", "2": "kąt mały do średniego", "3": "kąt średni do dużego",
+            "4": "kąt największy: końce patrzą od siebie"}
+SHAPE_TEXT = {"ROD": "bardzo wydłużony (pałeczka)", "MID": "pośredni", "COMPACT": "zbity (zwinięty)"}
+POT_TEXT = {"HIGH": "DC50 <= 10 nM (silny degrader)", "MED": "DC50 10-100 nM", "LOW": "DC50 > 100 nM (słaby)"}
 
 
 def explain_token(fam, val):
@@ -64,6 +76,14 @@ def explain_token(fam, val):
         return name, f"{val} atomów ciężkich", False
     if fam == "SPAN":
         return name, f"{val} wiązań między punktami przyłączenia", False
+    if fam == "DIST":
+        return name, f"{val}-{int(val) + 2} Å (mediana z konformerów)", False
+    if fam == "ANG":
+        return name, ANG_TEXT.get(val, val), False
+    if fam == "SHAPE":
+        return name, SHAPE_TEXT.get(val, val), False
+    if fam == "POTENCY":
+        return name, POT_TEXT.get(val, val), False
     return name, val, False
 
 
@@ -205,7 +225,12 @@ def verdict_text(smp):
     sa = f" · SA {smp['sa']:.1f}" if smp.get("sa") is not None else ""
     base = f"linker: {smp['n_atoms']} at., {smp['type']}{sa}"
     flags = [("długość", smp["len_ok"]), ("typ", smp["type_ok"]), ("rozpiętość", smp.get("span_ok")), ("złożenie", smp["asm"])]
-    marks = "  ".join(f"{n} {'✓' if v else '✗'}" for n, v in flags if v is not None)
+    g = smp.get("geom")
+    if g:                                                       # zmierzona geometria; ✓/✗ tylko dla cech, o które prosił token
+        base += f"\n3D: {g['dist']:.1f} Å · kąt {g['ang']} · {g['shape']}"
+        flags += [("odległość", g.get("dist_ok")), ("kąt", g.get("ang_ok")), ("kształt", g.get("shape_ok"))]
+    items = [f"{n} {'✓' if v else '✗'}" for n, v in flags if v is not None]
+    marks = "\n".join("  ".join(items[i:i + 4]) for i in range(0, len(items), 4))       # po 4 znaczki w wierszu, żeby nie wychodziły poza kolumnę
     return f"{base}\n{marks}  →  {'✓ OK' if smp['all_ok'] else '✗ nie spełnia'}"
 
 
@@ -222,18 +247,19 @@ def case_figure(case, path, cols=3):
         inputs.append((draw_protac(case["warhead"], case["e3"], case["ref_linker"], size, "png"), "PROTAC z bazy (wzorzec)",
                        f"linker wzorcowy: {case['length']} at., {case['link_type']}", INK))
     results = []
-    for s in case["scenarios"]:
+    shown = [s for s in case["scenarios"] if s["name"] in RS.CORE] or case["scenarios"][:9]     # na rysunku tylko kluczowe scenariusze (reszta jest w raporcie HTML)
+    for s in shown:
         g = s["samples"][0]
         desc = "\n".join(textwrap.wrap(s["desc"], 58))
         results.append((sample_image(case, g, size, "png"), s["name"] + "  ·  wynik zachłanny (greedy)",
-                        f"{s['tokens']}\n{desc}", verdict_text(g), GREEN if g["all_ok"] else RED))
+                        "\n".join(textwrap.wrap(s["tokens"], 62)) + f"\n{desc}", verdict_text(g), GREEN if g["all_ok"] else RED))
         top = s["ranked"][0] if s.get("ranked") else None       # najlepszy kandydat po filtrze (jeśli inny niż zachłanny)
         if top and top["linker"] != g["linker"]:
             sa = "" if top.get("sa") is None else f", SA {top['sa']:.2f}"
             results.append((sample_image(case, top, size, "png"), s["name"] + f"  ·  #1 po filtrze (×{top['count']} w puli{sa})",
                             "ten sam scenariusz, najlepszy kandydat po filtrze jakości", verdict_text(top), GREEN))
     n_rows = int(np.ceil(len(results) / cols))
-    strip_h, gap_h, img_h, txt_h, in_txt_h = 0.5, 0.45, 4.3, 1.5, 0.6
+    strip_h, gap_h, img_h, txt_h, in_txt_h = 0.5, 0.45, 4.3, 2.4, 0.6      # txt_h: tokeny (2 wiersze) + opis (do 3) + werdykt (3), więc wysoki wiersz tekstu
     height = 1.8 + 2 * (strip_h + gap_h) + img_h + in_txt_h + (img_h + txt_h) * n_rows + 0.9
     fig = plt.figure(figsize=(6.3 * cols, height))
     ratios = [strip_h, gap_h, img_h, in_txt_h, strip_h, gap_h] + [r for _ in range(n_rows) for r in (img_h, txt_h)]
@@ -259,7 +285,7 @@ def case_figure(case, path, cols=3):
         tx.axis("off")
         tx.text(0, 1, info, transform=tx.transAxes, fontsize=10.5, color=INK2, va="top", linespacing=1.4)
         if verdict:
-            tx.text(0, 0.5, verdict, transform=tx.transAxes, fontsize=10.8, color=color, va="top", linespacing=1.4, fontweight="bold")
+            tx.text(0, 0.47, verdict, transform=tx.transAxes, fontsize=10.8, color=color, va="top", linespacing=1.4, fontweight="bold")
 
     strip(0, "1. WEJŚCIE — to dostaje model (dwa fragmenty z punktami przyłączenia *)")
     for j, (img, title, sub, color) in enumerate(inputs):
@@ -274,8 +300,9 @@ def case_figure(case, path, cols=3):
              "Model dostaje oba końce i tokeny sterujące, a generuje linker.", fontsize=11.5, color=INK2, va="center")
     handles = [Patch(color=ROLE_HEX[r], label=ROLE_LABEL[r]) for r in ("warhead", "linker", "e3")]
     fig.legend(handles=handles, loc="center left", bbox_to_anchor=(0.015, 1 - 1.3 / height), ncol=3, frameon=False, fontsize=12)
-    fig.text(0.015, 0.4 / height, "Tokeny: [L_n] długość linkera w atomach, [LINK_x] jego typ, [SPAN_n] liczba wiązań między końcami, [E3_x] klasa ligazy, "
-             "[TGT_x] klasa celu; AUTO / ANY = bez wskazówki. SA = łatwość syntezy (1 łatwo, 10 trudno).", fontsize=10.5, color=INK2, va="center")
+    fig.text(0.015, 0.4 / height, "Tokeny: [L_n] długość linkera, [LINK_x] typ, [SPAN_n] rozpiętość, [POTENCY_x] potencja, [DIST_n] odległość końców (Å), [ANG_x] kąt, "
+             "[SHAPE_x] kształt;\nAUTO / UNK = bez wskazówki. 3D = zmierzona geometria wyniku. SA = łatwość syntezy (1 łatwo, 10 trudno).",
+             fontsize=10.5, color=INK2, va="center")
     fig.savefig(path, dpi=110)
     plt.close(fig)
 
@@ -308,6 +335,16 @@ tr:nth-child(even) td{background:#fafbfc}
 .chip{display:inline-flex;flex-direction:column;border:1.5px solid;border-radius:8px;padding:4px 10px;font-size:13.5px;line-height:1.35;background:#fff}
 .chip code{background:none;padding:0;font-weight:700;font-size:13.5px}
 .chip.l{border-color:#257de0} .chip.k{border-color:#f47230} .chip.s{border-color:#00b894} .chip.e{border-color:#6a4ce2} .chip.t{border-color:#f2a600}
+.chip.p{border-color:#c0282a} .chip.d{border-color:#0a7d2c} .chip.a{border-color:#8a5a00} .chip.h{border-color:#7a3fb5}
+.test{background:#fff;border:1px solid #dde0e5;border-radius:10px;padding:8px 22px 18px;margin:22px 0}
+.test h3{margin:12px 0 8px;font-size:22px} .tid{background:#191919;color:#fff;border-radius:6px;padding:1px 9px;margin-right:8px;font-size:18px}
+.tgrid{display:grid;grid-template-columns:130px 1fr;gap:8px 16px;margin:8px 0} .tlab{font-weight:700;color:#555;font-size:14px;text-transform:uppercase;letter-spacing:.03em}
+.tres{margin:14px 0;padding:12px 14px;background:#f6f8fb;border-radius:8px} .tcon{margin:8px 0 2px;padding:10px 14px;border:2px solid #257de0;border-radius:8px;background:#f2f7fe}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin:12px 0}
+.stat{background:#f6f8fb;border:1px solid #dde0e5;border-radius:10px;padding:12px 14px} .sv{font-size:30px;font-weight:700;color:#191919} .sl{font-size:14.5px;font-weight:600}
+.sh{font-size:13px;color:#666;margin-top:2px}
+pre.io{background:#191919;color:#e9eef7;padding:12px 14px;border-radius:8px;white-space:pre-wrap;word-break:break-all;font-size:13px;line-height:1.5}
+pre.io.out{background:#3a2308;color:#ffd9b3}
 .chip.neutral{border-style:dashed;border-color:#aaa;color:#777} .chip.neutral code{font-weight:400}
 .inputs,.cards{display:flex;flex-wrap:wrap;gap:14px;align-items:flex-start}
 .box,.card{border:1px solid #d5d9df;border-radius:8px;padding:8px;background:#fff}
@@ -361,6 +398,16 @@ def card(case, x, title, full, size, note=""):
               _b("typ = [LINK_x]", x["type_ok"], "typ linkera zgadza się z tokenem [LINK_x]; – = nie podano"),
               _b("rozpiętość = [SPAN_n]", x.get("span_ok"), "liczba wiązań między punktami przyłączenia zgadza się z [SPAN_n]; – = nie podano"),
               _b("pasuje między warhead i E3", x["asm"], "z warheadu, linkera i ligandu E3 da się złożyć poprawną cząsteczkę")]
+    g = x.get("geom")
+    if g:                                                        # zmierzona geometria (konformery) i, gdy były żądania, werdykt względem tokenów
+        desc += f"<br>geometria 3D: {g['dist']:.1f} Å, kąt {g['ang']} ({g['ang_deg']:.0f}°), {g['shape']}"
+        for key, label, tip in (("dist_ok", "odległość = [DIST_n]", "zmierzona odległość końców mieści się w żądanym przedziale 2 Å"),
+                                ("ang_ok", "kąt = [ANG_x]", "zmierzona klasa kąta zgadza się z żądaniem"),
+                                ("shape_ok", "kształt = [SHAPE_x]", "zmierzony kształt zgadza się z żądaniem")):
+            if g.get(key) is not None:
+                badges.append(_b(label, g[key], tip))
+        if g.get("dist_ok") is False and g.get("dist_near"):
+            badges.append(_b("odległość ±2 Å od żądanej", "info", "trafienie w sąsiedni przedział"))
     if x.get("pains_linker") is not None:
         badges.append(_b("bez PAINS w linkerze", not x["pains_linker"], "PAINS = wzorce związków dających fałszywe wyniki w testach; liczy się tylko, gdy dotyka linkera"))
     if x["valid"]:
@@ -406,25 +453,35 @@ def case_html(case, meta):
              "<h3>Wejście</h3>", f'<div class="inputs">{"".join(inputs)}</div>',
              "<h3>Przegląd scenariuszy</h3>", scenario_overview(case)]
     for i, s in enumerate(case["scenarios"]):
-        g_card = card(case, s["samples"][0], "Wynik zachłanny (greedy)", True, (440, 320))
+        g_card = card(case, s["samples"][0], "Wynik zachłanny (greedy)", s["name"] in RS.CORE, (440, 320) if s["name"] in RS.CORE else (300, 220))   # reszta: sam linker (mały rysunek)
         ranked = s.get("ranked", [])
         pool = s.get("pool")
+        core = s["name"] in RS.CORE                              # pełny ranking i próbki tylko dla kluczowych scenariuszy (HTML byłby za ciężki)
         top_html = ""
-        if pool:
+        pg = s.get("pool_geom")
+        if pg:
+            bits = [f"średnia zmierzona odległość linkerów z puli: {pg['mean_dist']:.1f} Å"]
+            for key, base, lab in (("dist_hit", "base_dist_hit", "w żądanym przedziale odległości"), ("ang_hit", "base_ang_hit", "w żądanej klasie kąta"),
+                                   ("shape_hit", "base_shape_hit", "o żądanym kształcie")):
+                if pg.get(key) is not None:
+                    bits.append(f"<b>{pg[key]:.0f}%</b> puli {lab}" + (f" (bez żądania: {pg[base]:.0f}%)" if pg.get(base) is not None else ""))
+            top_html += f'<div class="pool">Geometria puli: {" · ".join(bits)}.</div>'
+        if pool and core:
             if ranked and ranked[0]["linker"] == s["samples"][0]["linker"]:
                 top1 = '<div class="note" style="max-width:480px"><b>#1 w rankingu = wynik greedy</b> (ten sam linker, bez ponownego rysowania).</div>'
             elif ranked:
                 top1 = card(case, ranked[0], "#1 po filtrze", True, (440, 320), f" · wystąpił {ranked[0]['count']}× w puli {pool['n']}")
             else:
                 top1 = '<div class="note" style="max-width:480px"><b>Żaden kandydat z puli nie przeszedł filtra jakości</b> (zwykle sprzeczne albo zbyt trudne warunki).</div>'
-            rest = "".join(card(case, r, f"#{j + 2} po filtrze", False, (260, 190), f" · {r['count']}× w puli") for j, r in enumerate(ranked[1:], 0)
+            rest = "".join(card(case, r, f"#{j + 2} po filtrze", False, (260, 190), f" · {r['count']}× w puli") for j, r in enumerate(ranked[1:RANK_SHOW], 0)
                            if r["linker"] != s["samples"][0]["linker"])
-            top_html = (f'<h4>Ranking po filtrze jakości</h4><div class="pool">Z puli {pool["n"]} kandydatów ({pool["unique"]} unikalnych) '
+            top_html += (f'<h4>Ranking po filtrze jakości</h4><div class="pool">Z puli {pool["n"]} kandydatów ({pool["unique"]} unikalnych) '
                         f'filtr przeszło {pool["passed"]} ({pool["unique_passed"]} unikalnych). Kolejność: najpierw jak często model wygenerował '
                         f'dany linker, potem rosnące SA.</div><div class="cards">{top1}</div>'
                         + (f'<div class="cards" style="margin-top:12px">{rest}</div>' if rest else ""))
         n_smp = len(s["samples"]) - 1
-        smp_cards = "".join(card(case, s["samples"][j], f"Próbka {j}", False, (260, 190)) for j in range(1, len(s["samples"])))
+        smp_cards = "".join(card(case, s["samples"][j], f"Próbka {j}", False, (260, 190)) for j in range(1, len(s["samples"]))) if core else ""
+        n_smp = n_smp if core else 0
         parts.append(
             f'<section class="scen" id="{case["id"]}-{i}"><h3>{html.escape(s["name"])} <span class="tag">scenariusz</span></h3>'
             f'<p class="note">{html.escape(s["desc"])}</p><div class="chips">{token_chips(s["tokens"])}</div>'
@@ -501,37 +558,8 @@ def glossary_html(data, cases):
     n_pool = meta.get("candidates") or meta["samples"]
     sa_max = meta.get("sa_max", "?")
     return f"""
-<div class="panel"><h4 style="margin-top:0">PROTAC i jego części</h4>
-<p>PROTAC to cząsteczka, która łączy dwa białka: <b>białko docelowe</b> (to, które chcemy usunąć z komórki) i <b>ligazę E3</b> (enzym, który oznacza
-białka do rozkładu). Składa się z trzech części, a model generuje środkową:</p>{ANATOMY_SVG}{role_legend_html()}
-<p class="note">Kolory są takie same na wszystkich rysunkach: warhead niebieski, linker pomarańczowy, ligand E3 turkusowy.</p></div>
-
-<h3>Tokeny sterujące — jak „zamawiamy” linker</h3>
-<p>Na początku wejścia modelu stoi pięć tokenów. Każdy zawęża to, co model ma wygenerować; wartość <code>AUTO</code> / <code>ANY</code> oznacza
-„bez wskazówki” (model decyduje sam). Poniżej przykład: <span class="chips" style="display:inline-flex">{token_chips("[L_11] [LINK_PEG] [SPAN_9] [E3_CRBN] [TGT_KINASE]")}</span></p>
-<div class="grid2">
-<div class="def"><h4><code>[L_n]</code> długość</h4><p>Ile atomów ciężkich (bez wodorów i bez gwiazdek) ma mieć linker, np. <code>[L_11]</code> = 11 atomów.</p></div>
-<div class="def"><h4><code>[LINK_x]</code> typ</h4><p>Rodzaj szkieletu: <b>PEG</b> (jednostki glikolu etylenowego), <b>ALKYL</b> (łańcuch CH2), <b>CYCLIC</b> (z pierścieniem),
-<b>LINEAR</b> (inne łańcuchy).</p></div>
-<div class="def"><h4><code>[SPAN_n]</code> rozpiętość</h4><p>Liczba wiązań na najkrótszej drodze między dwoma punktami przyłączenia (<code>*</code>): jak daleko linker rozstawia
-warhead i ligand E3. Linker może być „kręty” (długi, ale mała rozpiętość) albo prosty.</p></div>
-<div class="def"><h4><code>[E3_x]</code> klasa ligazy</h4><p>Którą ligazę wiąże część E3: CRBN, VHL, IAP, MDM2 lub inna. Pomaga modelowi dobrać typowy dla niej linker.</p></div>
-<div class="def"><h4><code>[TGT_x]</code> klasa celu</h4><p>Rodzina białka docelowego (np. KINASE, NUCLEAR, EPIGENETIC, BCL2, RAS_TF, OTHER). Podobnie: wskazówka, jakie linkery pasują.</p></div>
-<div class="def"><h4>Scenariusz</h4><p>To jedna kombinacja tokenów dla tej samej pary warhead + E3, np. „tylko długość” albo „wymuszony typ PEG”. Porównanie scenariuszy
-pokazuje, czy model reaguje na tokeny.</p></div></div>
+<p class="note">Objaśnienie PROTAC-u, tokenów i sposobów generowania jest w części 1 (mini-wykład). Tu zostaje to, co potrzebne do czytania kart wyników.</p>
 <h4>Scenariusze użyte w tym przebiegu</h4>{scenarios_table(cases)}
-
-<h3>Wynik zachłanny, próbki, pula i ranking</h3>
-<p>Dla każdego scenariusza model generuje wiele wersji linkera. Nie jest to powtórzenie tego samego, tylko różne sposoby generowania:</p>
-<div class="flow"><div><b>Wejście</b>warhead* + E3* + tokeny</div>
-<div><b>Wynik zachłanny (greedy)</b>1 wynik: model zawsze wybiera najbardziej prawdopodobny następny znak; powtarzalny</div>
-<div><b>Próbki</b>wyniki losowane z rozkładu modelu (T={meta.get('temperature')}, top-p {meta.get('top_p')}); różnorodne, ale częściej błędne</div>
-<div><b>Pula = {n_pool}</b>greedy + próbki; z niej wybieramy najlepsze</div>
-<div><b>Filtr jakości</b>zostają tylko linkery spełniające warunki z kryteriów poniżej</div>
-<div><b>Ranking</b>unikalne linkery po filtrze: najczęstsze w puli, potem o najniższym SA</div></div>
-<p class="how">W raporcie: karta „wynik zachłanny” = jeden pewny wynik; „ranking po filtrze” = najlepsze z puli; rozwijana lista „próbki” pokazuje
-{meta['samples'] - 1} pierwszych próbek, żeby było widać różnorodność. Częstość w puli jest miarą pewności modelu: jeśli linker pojawił się 8 razy na {n_pool},
-model „jest go pewien”.</p>
 
 <h3>Znaczki na kartach wyników</h3>
 <div class="grid2">
@@ -551,34 +579,51 @@ dotyka jego atomów; PAINS w samym warheadzie lub ligandzie E3 nie jest winą li
 """
 
 
-def write_html(data, df, summary_png, path):
+def data_uri(path):
+    """Plik PNG -> adres data: do wbudowania w raport (albo pusty napis, gdy pliku nie ma)."""
+    if not path or not os.path.exists(path):
+        return ""
+    return "data:image/png;base64," + base64.b64encode(open(path, "rb").read()).decode()
+
+
+def write_html(data, df, summary_png, path, geom_png=None, temp_png=None):
     meta = data["meta"]
     cases = data["cases"]
-    img = base64.b64encode(open(summary_png, "rb").read()).decode()
-    nav = ("<nav><b>Inferencja</b><a href='#jak-czytac'>1. Jak czytać</a><a href='#podsumowanie'>2. Podsumowanie</a>"
-           "<span>3. Przypadki:</span>" + "".join(f"<a href='#{c['id']}'>{c['id']} ({html.escape(c['target_name'] or c['tgt_class'])})</a>" for c in cases) + "</nav>")
+    img = data_uri(summary_png)
+    nav = ("<nav><b>Inferencja</b><a href='#wyklad'>1. Mini-wykład</a><a href='#testy'>2. Testy</a>"
+           "<span>(" + " ".join(f"<a href='#{t}'>{t}</a>" for t, _ in RS.TESTS) + ")</span>"
+           "<a href='#przypadki'>3. Przypadki:</a>" + "".join(f"<a href='#{c['id']}'>{c['id']} ({html.escape(c['target_name'] or c['tgt_class'])})</a>" for c in cases) +
+           "<a href='#ograniczenia'>4. Ograniczenia</a></nav>")
+    skipped = meta.get("skipped_scenarios") or []
+    skip_note = (f'<p class="note"><b>Pominięte scenariusze:</b> {html.escape(", ".join(skipped))} (ten model nie zna potrzebnych tokenów).</p>' if skipped else "")
+    lecture = RS.lecture_html(data, cases, token_chips, ANATOMY_SVG, role_legend_html())
+    tests = RS.tests_html(data, cases, df, token_chips)
+    tests = tests.replace("__GEOM_PNG__", data_uri(geom_png)).replace("__TEMP_PNG__", data_uri(temp_png))
+    dim = df[[RS.group_of(n) in ("T1", "T2", "T3") for n in df["scenariusz"]]]
     head = f"""<h1>Inferencja modelu {html.escape(meta['model'])}</h1>
 <div class="meta">podział danych: {meta['split']} · ziarno {meta['seed']} · {len(cases)} przypadków · pula do rankingu: {meta.get('candidates', '–')} kandydatów na scenariusz ·
 filtr SA ≤ {meta.get('sa_max', '–')} · {meta['date']}</div>
-<p class="note">Raport pokazuje, jak model generuje linkery PROTAC dla wybranych par warhead + ligand E3 i czy reaguje na tokeny sterujące.
-Zacznij od części 2 (podsumowanie), a w razie wątpliwości co do pojęć zajrzyj do części 1.</p>
-<h2 id="jak-czytac">1. Jak czytać ten raport</h2>{glossary_html(data, cases)}
-<h2 id="podsumowanie">2. Podsumowanie scenariuszy</h2>
-<div class="panel"><b>Najważniejsze</b>{findings(df)}</div>
-<h3>Wykres</h3>
+<p class="note">Raport ma dwie funkcje: <b>uczy</b>, jak działa model (część 1 to mini-wykład od zera) i <b>pokazuje</b>, co model robi z konkretnymi cząsteczkami i czy reaguje na
+tokeny sterujące (część 2: testy T1-T6, część 3: szczegóły przypadków). Część 4 mówi, czego z tego raportu nie wolno wnioskować.</p>{skip_note}
+{lecture}
+{tests}
+<h3 id="podsumowanie">Zbiorcze podsumowanie scenariuszy topologii (T1-T3)</h3>
+<div class="panel"><b>Najważniejsze</b>{findings(dim) if len(dim) else ""}</div>
 <p class="note">Każdy wiersz to jeden scenariusz (w nawiasie liczba przypadków), każdy panel to inne pytanie. Wartości to odsetki 0–100%; wyższy słupek jest lepszy
-w panelach A, B i D. W panelu C „nowość” nie jest ani dobra, ani zła sama w sobie: wysoka oznacza, że model proponuje nowe linkery, niska, że głównie kopiuje bazę.</p>
-<img class="sum" src="data:image/png;base64,{img}" alt="Podsumowanie scenariuszy">
-<h3>Tabela</h3>{df_html(df)}
+w panelach A, B i D. W panelu C „nowość” nie jest ani dobra, ani zła sama w sobie: wysoka oznacza, że model proponuje nowe linkery, niska, że głównie kopiuje bazę.
+Scenariusze geometrii i potencji mają własne testy (T4, T5).</p>
+<img class="sum" src="{img}" alt="Podsumowanie scenariuszy">
+<h4>Tabela wszystkich scenariuszy</h4>{df_html(df)}
 <p class="note">Najedź na nagłówek kolumny, żeby zobaczyć jej definicję. Greedy = jeden najbardziej prawdopodobny wynik; Próbki = wyniki losowane; Pula po filtrze =
 odsetek kandydatów, którzy przeszli filtr jakości. – oznacza brak danych (np. tokenu nie podano w tym scenariuszu).</p>
 <h2 id="przypadki">3. Przypadki</h2>
-<p class="note">Dla każdego przypadku: wejście, przegląd scenariuszy w tabeli, a niżej szczegóły każdego scenariusza (tokeny z objaśnieniem, wynik greedy,
-ranking po filtrze i rozwijana lista próbek).</p>"""
+<p class="note">Dla każdego przypadku: wejście, przegląd scenariuszy w tabeli, a niżej szczegóły każdego scenariusza (tokeny z objaśnieniem, wynik greedy, geometria zmierzona z
+konformerów, a dla kluczowych scenariuszy ranking po filtrze i rozwijana lista próbek).</p>"""
     body = "\n".join(case_html(c, meta) for c in cases)
+    tail = RS.limits_html(data) + '<h2 id="slownik">5. Słownik znaczków i filtr jakości</h2>' + glossary_html(data, cases)
     with open(path, "w", encoding="utf-8") as f:
         f.write(f"<!DOCTYPE html><html lang='pl'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
-                f"<title>Inferencja {html.escape(meta['model'])}</title><style>{CSS}</style></head><body>{nav}<main>{head}{body}</main></body></html>")
+                f"<title>Inferencja {html.escape(meta['model'])}</title><style>{CSS}</style></head><body>{nav}<main>{head}{body}{tail}</main></body></html>")
 
 
 # ----------------------------------------------------------------------
@@ -591,12 +636,19 @@ def render_run(run_dir):
     df = stats_table(cases)
     df.to_csv(os.path.join(run_dir, "scenario_summary.csv"), index=False)
     summary_png = os.path.join(run_dir, "scenario_summary.png")
-    summary_figure(df, summary_png)
+    dim = df[[RS.group_of(n) in ("T1", "T2", "T3") for n in df["scenariusz"]]]          # wykres: tylko scenariusze topologii (geometria i potencja mają testy T4 i T5)
+    summary_figure(dim if len(dim) else df, summary_png)
+    geom_png = os.path.join(run_dir, "geometry_test.png")
+    temp_png = os.path.join(run_dir, "temperature_test.png")
+    if not RS.geometry_figure(cases, geom_png):
+        geom_png = None
+    if not RS.temperature_figure(data.get("temperature_test"), temp_png):
+        temp_png = None
     os.makedirs(os.path.join(run_dir, "cases"), exist_ok=True)
     for c in cases:
         case_figure(c, os.path.join(run_dir, "cases", f"{c['id']}.png"))
-    write_html({**data, "cases": cases}, df, summary_png, os.path.join(run_dir, "report.html"))
-    print(f"Zapisano: {os.path.join(run_dir, 'report.html')}, cases/*.png, scenario_summary.png")
+    write_html({**data, "cases": cases}, df, summary_png, os.path.join(run_dir, "report.html"), geom_png, temp_png)
+    print(f"Zapisano: {os.path.join(run_dir, 'report.html')}, cases/*.png, scenario_summary.png, geometry_test.png, temperature_test.png")
 
 
 def latest_run():
