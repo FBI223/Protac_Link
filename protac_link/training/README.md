@@ -15,7 +15,16 @@ Model to BART (6+6 warstw, ok. 47 mln parametrów) trenowany od zera, a potem do
 `finetune.py` raportuje na teście (`summary.md`, sekcja 1) **tryb AUTO** (wynik główny: model dostaje tylko warhead i E3), **PRED** (podpowiedzi przewidziane z warheadu i E3),
 baseline'y bez uczenia (`baseline_nn_*`, `baseline_freq_*`), exact na linkerach spoza train (`*_exact_novel`) oraz przeciek test → train; tryb z podpowiedziami ze złotego linkera
 (ORACLE) jest w sekcji 2 jako górna granica. Dodatkowo w AUTO: **top-k** (k = 3, 5, 10; `AUTO_BEAMS` = liczba propozycji beam search) i **top-k_any**, **wiarygodność** (poprawny + składalny + długość i SA w zakresie linkerów z train) z liczbą różnych
-sensownych propozycji oraz **odległość rozkładów** długości i typu od linkerów testu (`auto_len_tv`, `auto_type_tv` z odniesieniem `ref_*_tv`), raport sekcje 1a i 1b. Filtr „sensowny" odrzuca oczywiste śmieci,
+sensownych propozycji oraz **odległość rozkładów** długości i typu od linkerów testu (`auto_len_tv`, `auto_type_tv` z odniesieniem `ref_*_tv`), raport sekcje 1a i 1b, oraz **podobieństwo Tanimoto do złotego linkera** (sekcja 1c: `auto_sim`, `auto_sim_top3/10`, `auto_near_miss` = propozycja inna niż wzorzec, ale z Tanimoto ≥ 0,7,
+`auto_train_sim` = jak blisko najbliższego linkera z train; te same miary dla baseline'u `nn`) oraz **test sterowalności tokenu potencji** (sekcja 1d: `pot_exact_auto/true/wrong`,
+`pot_sim_*`, `pot_sensitive`; tylko przykłady testu z pomiarem DC50, generacja zachłanna z `[POTENCY_UNK]`, z prawdziwym kubełkiem i z dwoma błędnymi; działa tylko gdy dane mają token potencji).
+Dwie oceny nowych linkerów (bo `exact_novel` jest miarą niemal nieosiągalną: jedna para warhead+E3 ma wiele poprawnych linkerów): **sekcja 1e** (`novelty_yield`, klucze `nov_<beam|t07|t10|t13>_*`):
+próbkowanie 50 propozycji (top-p) w temperaturach 0,7 / 1,0 / 1,3 wobec beam search na 300 zapytaniach, miary to ile RÓŻNYCH sensownych linkerów SPOZA TRAIN wychodzi na zapytanie, jaki to
+udział puli, Tanimoto do wzorca i pokrycie złotego linkera; ustawienia `NOVELTY_PROMPTS`, `NOVELTY_SAMPLES`, `NOVELTY_TEMPS` w `finetune.py` (0 zapytań = pomiń). **Sekcja 1f**
+(`distance_control`, klucze `dist_*`; tylko gdy dane i model mają `[DIST_n]`): dla każdego zapytania 3 żądania odległości (prawdziwy przedział złotego linkera oraz ±4 Å) i kontrola z `[DIST_AUTO]`,
+próbkowanie `DIST_SAMPLES` linkerów, odległość wygenerowanych sensownych linkerów z konformerów samego linkera i sprawdzenie, czy mieści się w przedziale; trafienie z żądaniem vs bez,
+błąd w Å, liczba NOWYCH linkerów spełniających żądanie i nachylenie wewnątrz zapytania (1 = pełne sterowanie, 0 = ignorowanie tokenu). Konformery liczy `GEOM_PROCS` procesów
+(cache geometrii tylko do odczytu). Filtr „sensowny" odrzuca oczywiste śmieci,
 a nie dowodzi działania biologicznego. Wyłączysz to przez `HONEST_EVAL = False` w USTAWIENIACH `finetune.py` (`PRED_HINTS` wyłącza tylko PRED). Te same liczby
 (na tych samych przykładach) liczy ablacja, więc wynik z `finetune.py` jest porównywalny z wariantem `pretrained` z ablacji.
 

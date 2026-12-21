@@ -98,6 +98,10 @@ opcjonalnie:  [L_9] [LINK_PEG] [SPAN_6] [E3_CRBN] [TGT_KINASE] warhead* <SEP> E3
 | `[SPAN_n]`, `[SPAN_AUTO]` | rozpiętość = liczba wiązań między dwoma punktami przyłączenia `*` (efektywna długość: pierścień skraca drogę, więc linker o tej samej liczbie atomów może mieć inną rozpiętość; maks. 32) | pretraining i fine-tuning |
 | `[E3_x]` | klasa ligazy: `CRBN`, `VHL`, `IAP`, `MDM2`, `OTHER`, `ANY` | tylko fine-tuning; domyślnie wyłączony |
 | `[TGT_x]` | klasa celu: `KINASE`, `NUCLEAR`, `EPIGENETIC`, `BCL2`, `RAS_TF`, `OTHER`, `ANY` | tylko fine-tuning; domyślnie wyłączony |
+| `[POTENCY_x]` | potencja degradacji (kubełek DC50 z baz): `HIGH` (≤ 10 nM), `MED` (10-100 nM), `LOW` (> 100 nM), `UNK` (brak pomiaru albo token neutralny); pomiar ma ok. 17% PROTAC-ów | tylko fine-tuning (`data.finetune_conditioning.use_potency_token`, domyślnie włączony); token był zarezerwowany w tokenizerze, więc bez nowego tokenizera i pretreningu; w ocenie AUTO neutralny |
+| `[DIST_n]` | odległość między końcami linkera w Å (mediana po konformerach SAMEGO linkera, przedziały co 2 Å: `[DIST_8]` = 8-10 Å) | tylko fine-tuning (`use_dist_token`, domyślnie wyłączony); dopisany na końcu słownika, bez nowego pretreningu; podpowiedź ze złotego linkera, w ocenie AUTO neutralny |
+| `[ANG_x]` | kąt między kierunkami wyjścia z linkera, `1` (zawinięty) ... `4` (końce patrzą od siebie), kwartyle rozkładu linkerów | jak wyżej (`use_angle_token`) |
+| `[SHAPE_x]` | wydłużenie linkera z NPR1: `ROD` / `MID` / `COMPACT` | jak wyżej (`use_shape_token`) |
 
 **Dropout tokenów** (zbiór train; val i test mają pełne tokeny): w `data.token_dropout_all` (0,25) przykładów WSZYSTKIE tokeny sterujące są neutralne
 naraz (`[L_AUTO] [LINK_AUTO] [SPAN_AUTO]`), a w pozostałych każdy token jest zastępowany osobno z `data.token_dropout` (0,1). Pierwszy mechanizm uczy trybu
@@ -140,6 +144,8 @@ bo błędne podpowiedzi zawężają model do złej długości; przy takiej trafn
 
 **Exact jest miarą surową**, bo ten sam warhead i E3 mają w danych często kilka linkerów (sufit exact ok. 48%). Dlatego w trybie AUTO raportujemy też:
 - **top-k** (k = 3, 5, 10, beam search): czy złoty linker jest wśród propozycji, oraz **top-k_any**: czy któraś propozycja to którykolwiek znany linker dla tej pary;
+- **podobieństwo Tanimoto do złotego linkera** (odcisk Morgana r=2, ×100): propozycja nr 1 i najlepsza z k propozycji (częściowy kredyt za linker bliski wzorcowi), odsetek „prawie trafień"
+  (inny niż wzorzec, ale Tanimoto ≥ 0,7) oraz podobieństwo do najbliższego linkera z train (blisko 100 = model kopiuje bibliotekę zamiast generować nowe linkery);
 - **wiarygodność:** linker jest „sensowny", gdy jest poprawny (SMILES z dwoma `*`), składalny między warhead i E3, ma długość w zakresie linkerów z train (percentyle 1-99)
   i SA nie gorsze niż percentyl 99 z train. Raportujemy % sensownych wyników zachłannych, % sensownych wśród propozycji beam search i liczbę **różnych** sensownych propozycji na zapytanie;
 - **zgodność rozkładów:** odległość (total variation, 0% = identyczne) rozkładu długości i typu wygenerowanych linkerów od rozkładu linkerów testu, z odniesieniem
@@ -224,8 +230,9 @@ parametry uczenia tylko w `training.finetune`/`training.pretraining`. Żeby mie�
   analogi testowych warheadów razem z ich prawdziwymi linkerami podałyby odpowiedź (przeciek). Split val/test jest ustalany na samych bazach, więc val i test są takie same
   jak bez patentów (sprawdzone na plikach); patenty dopisuje się potem do train i odpadają te, które mogłyby je zanieczyścić (cel z grupy val/test, warhead z Tanimoto >= 0,7
   do warheadu z val/test, duplikat, brak celu dopasowanego do UniProt, limit 10 wierszy na parę warhead+E3). Rozkład musi używać biblioteki linkerów PROTAC-DB, więc patenty
-  dodają nowe pary warhead+E3 i cele, ale **nie nowe linkery**. Szczegóły i liczby: `protac_link/data/README.md`. Jeśli wynik na teście po dodaniu patentów spadnie, patenty
-  można wyłączyć (`data.patents.enabled: false`) bez zmiany reszty.
+  dodają nowe pary warhead+E3 i cele (oraz ok. 260 linkerów z biblioteki, których nie było w train z samych baz). Szczegóły i liczby: `protac_link/data/README.md`.
+  **Domyślnie patenty są WYŁĄCZONE (`data.patents.enabled: false`).** Porównanie z patentami i bez (te same val i test, 2 ziarna, sparowany bootstrap) pokazało, że patenty
+  pogarszają wynik główny AUTO (exact -1,4 pp, top-5 -2,2 pp, udział nowych linkerów w propozycjach 3,7% zamiast 7,6%), a poprawiają tylko ORACLE (exact +3,9 pp).
 - **Linkery dominujące w train** (propyl, piperydyna itd.) zawyżają exact i uczą powtarzania; rozważ ograniczenie liczby wystąpień jednego linkera lub ważenie próbek.
 - **Podpowiedzi przewidywane (PRED) są słabe** (zob. „Ewaluacja”); poprawa klasyfikatora podpowiedzi albo retrieval (podanie modelowi linkerów z podobnych warheadów z train) to kolejne kroki.
 - Przebudowanie tokenizera (`build_tokenizers`) zmienia identyfikatory tokenów i unieważnia pretrenowane modele.

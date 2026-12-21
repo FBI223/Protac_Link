@@ -51,6 +51,16 @@ wymiarach, a nie generowanie. Dlatego raport (`summary.md`) ma trzy tabele, od n
 - Ocena BEZ wskazówek (`test_auto_valid`, `test_auto_all_ok`, `test_auto_exact`, `test_auto_novel`): te same przykłady testu z wszystkimi tokenami neutralnymi
   (`[L_AUTO]`, `[LINK_AUTO]`, `[SPAN_AUTO]`, `[E3_ANY]`, `[TGT_ANY]`). Dzięki niej widać, ile daje dropout tokenów (`no_dropout` nigdy nie widział tokenów neutralnych).
   Ustawienia domyślne to 3 ziarna i `RUN_TAG = "full"` (wyniki w `ablation_runs_target_full`; stary `quick` zostaje jako archiwum bez oceny AUTO).
+- **Wariant `no_potency`** (bez `[POTENCY_x]`) mierzy, czy token potencji DC50 zmienia wynik AUTO; ma sens, gdy `data.finetune_conditioning.use_potency_token` jest włączony (reszta wariantów ma wtedy ten token w wejściu, a `no_cond` go też usuwa). Token ma pomiar tylko dla ok. 17% PROTAC-ów, więc spodziewaj się małej różnicy w exact; jego użyteczność to raczej sterowanie (scenariusze `potencja_<X>` w `infer.py`).
+- **Warianty-koncepcje `plus_dist`, `plus_angle`, `plus_shape`, `plus_geom`** dopisują do wejścia tokeny geometrii linkera (`[DIST_n]`, `[ANG_x]`, `[SHAPE_x]`, z kolumn
+  `dist_class`, `ang_class`, `shape_class` plików fine-tuningu; dane trzeba przeliczyć `prepare_finetune_data`). Liczą się na **jednym ziarnie** (`"seeds": [0]` w `VARIANTS`),
+  żeby tanio sprawdzać wiele pomysłów; porównuje się je z `pretrained` z tego samego ziarna, a wnioski w raporcie są oznaczone jako eksploracyjne. Różnice rzędu 1-2 pp to szum;
+  wariant, który wygląda obiecująco, powtórz na kilku ziarnach (usuń `seeds` z jego definicji). Dropout nowych tokenów jest jak w danych: gdy [L_n], [LINK_x] i [SPAN_n] są neutralne,
+  neutralne są też one, a poza tym każdy token osobno z `data.token_dropout`. Ocena AUTO neutralizuje je w teście (tabele AUTO to wynik BEZ podpowiedzi), a tabela ORACLE
+  używa prawdziwych wartości, więc daje górną granicę tego, co token mógłby wnieść.
+- **Warianty `no_dist`, `no_angle`, `no_shape`, `no_geom`** (też 1 ziarno) to odwrotność `plus_*`: dla danych z włączonymi `use_dist_token` / `use_angle_token` / `use_shape_token` baza `pretrained`
+  ma te tokeny, a te warianty fine-tunują ten sam model bez nich („ile daje token”). Bez tokenów w danych są tożsame z `pretrained`, więc wyłącz je z `ACTIVE`.
+  `plus_*` z kolei dopisują token do danych, które go nie mają (fine-tuning z nowymi embeddingami); gdy dane już go mają, nic nie zmieniają.
 - **Warianty `no_e3`, `no_tgt`, `no_e3_tgt` i `no_augment` usunięto:** po decyzjach z ablacji `full` tokeny `[E3_x]`/`[TGT_x]` i augmentacja są wyłączone
   w `config.yaml`, więc byłyby tożsame z bazą (`pretrained`). Wariant `augment` (augmentacja włączona) zostaje do porównania z bazą.
   Pytanie odwrotne (czy dodanie E3/celu coś daje) wymaga włączenia `use_e3_token`/`use_target_token` w config.yaml i ponownego `prepare_finetune_data`.
