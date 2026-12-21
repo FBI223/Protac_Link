@@ -29,7 +29,7 @@ from protac_link.common.props import is_pains, linker_props, pains_touches
 from protac_link.common.protac_format import linker_span, linker_type
 from protac_link.training.train_utils import USE_CUDA
 
-COND_TOKEN = re.compile(r"^\[(L_|LINK_|SPAN_|E3_|TGT_)")
+COND_TOKEN = re.compile(r"^\[(L_|LINK_|SPAN_|E3_|TGT_|POTENCY_|DIST_|ANG_|SHAPE_)")
 
 
 # ----------------------------------------------------------------------

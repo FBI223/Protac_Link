@@ -26,7 +26,7 @@ RESUME = True          # True = wznów przerwany trening od ostatniego checkpoin
 EVAL_STEPS = 2000      # co ile kroków liczyć eval loss i zapisywać checkpoint
 LOGGING_STEPS = 100    # co ile kroków logować train loss
 
-from protac_link.common.config import abspath, load_config
+from protac_link.common.config import abspath, load_config, pretrain_path
 from protac_link.training.models import get_model
 from protac_link.training.train_utils import (LengthBucketTrainer, batch_plan, check_position_limits, free_memory,
                                               get_lengths, length_limits, load_tokenizer, make_collator,
@@ -51,7 +51,7 @@ def main():
     os.makedirs(output_dir, exist_ok=True)
 
     # plik pretrainingu wczytujemy raz (datasets mapuje go na dysk, więc nie zajmuje całej pamięci); wspólny dla wszystkich modeli
-    raw = load_dataset("csv", data_files=abspath(config["data"]["pretrain_data"]), split="train")
+    raw = load_dataset("csv", data_files=pretrain_path(config), split="train")      # z tokenami geometrii, gdy data.pretrain_geometry.enabled
     print(f"Surowy dataset: {len(raw):,} przykładów")
     raw_train, raw_eval = split_raw(raw, pt, molecule_margin(config))
     print(f"Używam: train={len(raw_train):,}, eval={len(raw_eval):,}")
@@ -68,7 +68,9 @@ def main():
         print(f"\n{'=' * 60}\nRozpoczynam pre-training: {run_name}\n{'=' * 60}")
 
         # tokenizacja BEZ obcinania: przykłady dłuższe niż limity są odrzucane (obcięta kotwica psułaby parę wejście-cel)
-        tokenizer = load_tokenizer(tok_type)
+        # domyślnie pretraining NIE zna tokenów geometrii linkera (słownik 5000; dopisze je dopiero fine-tuning, load_pretrained); tylko przy
+        # data.pretrain_geometry.enabled słownik jest rozszerzony o nie na końcu (model ze słownikiem o 25 większym)
+        tokenizer = load_tokenizer(tok_type, geometry=bool((config["data"].get("pretrain_geometry") or {}).get("enabled", False)))
         max_in, max_tgt = length_limits(pt, run)
         _, process_fn = make_preprocess(tokenizer, max_in, max_tgt)
         num_proc = pt.get("num_proc", 16)

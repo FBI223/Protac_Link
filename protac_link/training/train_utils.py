@@ -19,7 +19,7 @@ from transformers import DataCollatorForSeq2Seq, PreTrainedTokenizerFast, Traine
 
 from protac_link.common.chem import random_smiles
 from protac_link.common.config import tokenizer_dir
-from protac_link.common.protac_format import split_input
+from protac_link.common.protac_format import GEOMETRY_TOKENS, split_input
 from protac_link.common.markdown import df_to_md, md_table  # noqa: F401  (re-eksport: importują stąd finetune/ablation)
 
 USE_CUDA = torch.cuda.is_available()
@@ -172,12 +172,37 @@ class LengthBucketTrainer(Trainer):
 # ----------------------------------------------------------------------
 # Tokenizacja
 # ----------------------------------------------------------------------
-def load_tokenizer(name):
-    """Wczytuje tokenizer BPE z katalogu tokenizer_<name>/; brak tokenu pad zastępujemy eos (wymagane przy paddingu)."""
+def load_tokenizer(name, geometry=True):
+    """
+    Wczytuje tokenizer BPE z katalogu tokenizer_<name>/; brak tokenu pad zastępujemy eos (wymagane przy paddingu).
+    geometry=False (pretrain.py): bez tokenów geometrii linkera, żeby słownik pretrenowanego modelu zostął taki, jaki zapisał tokenizer.
+    """
     tok = PreTrainedTokenizerFast.from_pretrained(tokenizer_dir(name))
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
+    # Tokeny geometrii linkera ([DIST_n], [ANG_x], [SHAPE_x]) nie były zarezerwowane w słowniku: dopisujemy je NA KOŃCU (stałe ids, bo kolejność jest
+    # częścią formatu), więc pretrenowane modele i ich tokenizer zostają ważne; model dostaje dla nich nowe embeddingi w load_pretrained().
+    missing = [t for t in GEOMETRY_TOKENS if tok.convert_tokens_to_ids(t) in (None, tok.unk_token_id)] if geometry else []
+    if missing:
+        tok.add_tokens(missing, special_tokens=True)
     return tok
+
+
+def load_pretrained(model_cls, path, tokenizer):
+    """
+    Wczytuje pretrenowany model i dopasowuje embeddingi do tokenizera: tokeny dopisane na końcu słownika (geometria linkera) dostają nowe, losowo
+    zainicjowane wiersze, które uczą się w fine-tuningu (tak jak [E3_x] / [TGT_x] / [POTENCY_x], których pretraining też nie widział).
+    Błąd, gdy słowniki różnią się inaczej (np. po przebudowie tokenizera): wtedy trzeba powtórzyć pretraining.
+    """
+    model = model_cls.from_pretrained(path)
+    n_model, n_tok = model.get_input_embeddings().num_embeddings, len(tokenizer)
+    if not 0 <= n_tok - n_model <= len(GEOMETRY_TOKENS):
+        raise ValueError(f"Rozmiar słownika modelu ({n_model}) różni się od tokenizera ({n_tok}): fine-tuning musi używać TEGO SAMEGO tokenizera co "
+                         f"pretraining. Jeśli przebudowałeś tokenizer po pretreningu, powtórz pretraining.")
+    if n_tok > n_model:
+        print(f"[tokenizer] słownik modelu {n_model} -> {n_tok}: {n_tok - n_model} nowych tokenów (geometria linkera) na końcu, nowe embeddingi.")
+        model.resize_token_embeddings(n_tok)
+    return model
 
 
 def make_preprocess(tokenizer, max_in=127, max_tgt=127, keep_text=False):
