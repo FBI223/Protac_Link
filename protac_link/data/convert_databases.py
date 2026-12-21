@@ -17,6 +17,7 @@ import signal
 from collections import Counter
 from multiprocessing import Pool
 
+import numpy as np
 import pandas as pd
 from rdkit import Chem
 from tqdm import tqdm
@@ -79,6 +80,14 @@ def _uni_list(x):
     return list(dict.fromkeys(ids))
 
 
+def _activity(dc50, dmax):
+    """Surowe kolumny DC50 i Dmax bazy -> kolumny dc50_nm, dc50_op, dmax_pct (liczbowe; parse_dc50 / parse_dmax)."""
+    parsed = [parse_dc50(x) for x in dc50]
+    return {"dc50_nm": pd.Series([p[0] for p in parsed], index=dc50.index),
+            "dc50_op": pd.Series([p[1] for p in parsed], index=dc50.index),
+            "dmax_pct": pd.Series([parse_dmax(x) for x in dmax], index=dmax.index)}
+
+
 def load_sources(root):
     """Każda baza -> DataFrame: protac_smiles, target_name, target_uniprot, e3_ligase. Brakujące nazwy celów bierzemy z UniProt."""
     # nazwa kolumn w każdej bazie: (SMILES, nazwa celu, UniProt celu, ligaza); None = baza nie ma tej kolumny
@@ -104,6 +113,16 @@ def load_sources(root):
             raw[key] = tuple(d[c] if c else None for c in cols)
             if key == "patents":
                 extra[key] = {"patent": d["Patent Number"]}
+            elif key == "protac_db":
+                extra[key] = _activity(d["DC50 (nM)"], d["Dmax (%)"])
+            elif key == "protacpedia":                       # wartości z jednostką ('53 nM', '4.5 uM'), Dmax jak '~ 100 %'
+                extra[key] = _activity(d["Dc50"], d["Dmax"])
+            elif key == "tack":                              # jeden wiersz = jeden pomiar (Value_Type DC50 albo Dmax); operator osobno
+                is_dc, is_dm = d["Value_Type"].eq("DC50"), d["Value_Type"].eq("Dmax")
+                op = d["Value_Operator"].fillna("").astype(str)
+                dc_raw = (op + d["Value"].astype(str)).where(is_dc)
+                dm_raw = d["Value"].where(is_dm)
+                extra[key] = _activity(dc_raw, dm_raw)
 
     names = {}                                   # słownik UniProt -> nazwa (pierwszeństwo: PROTAC-DB, TACK, TPDDB)
     for key in ("protac_db", "tack", "tpddb"):
@@ -143,6 +162,74 @@ def load_sources(root):
     return out
 
 
+_UNIT_NM = {"pm": 1e-3, "nm": 1.0, "um": 1e3, "µm": 1e3, "μm": 1e3, "mm": 1e6}      # jednostka stężenia -> nM
+_NUM_RE = re.compile(r"([<>~]?)\s*(\d+(?:\.\d+)?)\s*([pnuµμm]M)?", re.I)
+
+
+def _geomean(vals):
+    """Średnia geometryczna zaokrąglona do 6 cyfr znaczących (bez szumu zmiennoprzecinkowego typu 559.9999999)."""
+    return float(f"{float(np.exp(np.mean(np.log(vals)))):.6g}")
+
+
+def parse_dc50(value, default_unit="nM"):
+    """
+    Pole DC50 z bazy -> (wartość w nM, operator): operator '=' (pomiar; także '~'), '>' albo '<' (wartość graniczna, np. '>1000' = nieaktywny).
+    Obsługuje zapisy typu '560', '<=10', '> 1000', '53 nM', '4.5 uM', '2/8' (kilka linii komórkowych). Wiele wartości dajemy średnią
+    geometryczną, o ile wszystkie są tego samego rodzaju (pomiary albo ten sam operator). Zakresy ('5-10', '>1 and <5'), 'N.D.' i
+    mieszanki pomiarów z wartościami granicznymi -> (NaN, None), bo są niejednoznaczne.
+    """
+    if value is None or (isinstance(value, float) and np.isnan(value)):
+        return np.nan, None
+    s = str(value).strip().replace("＞", ">").replace("＜", "<").replace("≥", ">").replace("≤", "<").replace(">=", ">").replace("<=", "<")
+    if not s or "and" in s.lower() or re.search(r"\d\s*-\s*\d", s):
+        return np.nan, None
+    found = _NUM_RE.findall(s)
+    if not found:
+        return np.nan, None
+    ops = {("=" if o in ("", "~") else o) for o, _, _ in found}
+    if len(ops) != 1:
+        return np.nan, None
+    vals = []
+    for _, num, unit in found:
+        v = float(num) * _UNIT_NM.get((unit or default_unit).lower(), 1.0)
+        if v <= 0:
+            return np.nan, None
+        vals.append(v)
+    return _geomean(vals), ops.pop()
+
+
+def parse_dmax(value):
+    """Dmax (%) z pola bazy ('80', '~ 100 %', '95/90'): średnia liczb, ograniczona do 0-100; brak liczby ('N.D.') -> NaN."""
+    if value is None or (isinstance(value, float) and np.isnan(value)):
+        return np.nan
+    nums = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", str(value))]
+    return float(min(max(np.mean(nums), 0.0), 100.0)) if nums else np.nan
+
+
+def aggregate_activity(df, keys=("protac_smiles", "target_uniprot")):
+    """
+    Ten sam PROTAC + cel może mieć kilka pomiarów (różne linie komórkowe, publikacje): zwracamy po jednym wierszu na klucz z kolumnami
+    dc50_nm (średnia geometryczna pomiarów '='; gdy ich nie ma, pierwsza wartość graniczna), dc50_op i dmax_pct (średnia).
+    """
+    acc = {}
+    for k, nm, op, dm in zip(zip(*(df[c].fillna("") for c in keys)), df["dc50_nm"], df["dc50_op"], df["dmax_pct"]):   # brak celu = ""
+        a = acc.setdefault(k, {"exact": [], "cens": [], "dmax": []})
+        if not np.isnan(nm):
+            (a["exact"] if op == "=" else a["cens"]).append((nm, op))
+        if not np.isnan(dm):
+            a["dmax"].append(dm)
+    rows = []
+    for k, a in acc.items():
+        if a["exact"]:
+            dc, op = _geomean([v for v, _ in a["exact"]]), "="
+        elif a["cens"]:
+            dc, op = a["cens"][0]
+        else:
+            dc, op = np.nan, None
+        rows.append((*k, dc, op, float(np.mean(a["dmax"])) if a["dmax"] else np.nan))
+    return pd.DataFrame(rows, columns=[*keys, "dc50_nm", "dc50_op", "dmax_pct"])
+
+
 def _name_tokens(name):
     """Nazwa celu -> znormalizowane człony (małe litery, bez znaków specjalnych): "SMARCA2/SMARCA4" -> ["smarca2", "smarca4"]."""
     if not isinstance(name, str):
@@ -180,6 +267,11 @@ def main():
             df["protac_smiles"] = df["protac_smiles"].astype(str).str.strip()
             if name == "patents":      # patenty podają sole i rozpuszczalniki (np. ".O=C(O)C(F)(F)F"): zostaje największy fragment, żeby duplikaty były wykrywalne
                 df["protac_smiles"] = df["protac_smiles"].map(_main_fragment)
+            if "dc50_nm" in df.columns:    # kilka pomiarów tego samego PROTAC-a i celu -> jedna wartość (przed usunięciem duplikatów)
+                act = aggregate_activity(df)
+                df = df.drop(columns=["dc50_nm", "dc50_op", "dmax_pct"]).drop_duplicates(["protac_smiles", "target_uniprot"])
+                df = df.assign(_u=df["target_uniprot"].fillna("")).merge(
+                    act.rename(columns={"target_uniprot": "_u"}), on=["protac_smiles", "_u"], how="left").drop(columns="_u")
             df = df.drop_duplicates(["protac_smiles", "target_uniprot"]).reset_index(drop=True)
             if a.limit:
                 df = df.sample(min(a.limit, len(df)), random_state=0).reset_index(drop=True)
@@ -199,10 +291,16 @@ def main():
                            "target_uniprot": r.target_uniprot, "e3_ligase": r.e3_ligase, "source": name}
                     if "patent" in df.columns:
                         row["patent"] = r.patent
+                    if "dc50_nm" in df.columns:
+                        row.update(dc50_nm=r.dc50_nm, dc50_op=r.dc50_op, dmax_pct=r.dmax_pct)
                     rows.append(row)
             pd.DataFrame(rows).to_csv(os.path.join(out_dir, f"{name}.csv"), index=False)
             ok = why_count.get("ok", 0)
             print(f"[{name}] rozłożono {ok}/{len(df)} ({ok / max(len(df), 1):.0%}) -> {out_dir}/{name}.csv")
+            if rows and "dc50_nm" in rows[0]:
+                out_df = pd.DataFrame(rows)
+                n_dc, n_ex = int(out_df["dc50_nm"].notna().sum()), int((out_df["dc50_op"] == "=").sum())
+                print(f"[{name}] z DC50: {n_dc} wierszy ({n_dc / len(out_df):.0%}), w tym pomiary dokładne: {n_ex}; z Dmax: {int(out_df['dmax_pct'].notna().sum())}")
             for k, v in why_count.most_common():
                 if k != "ok":
                     print(f"      odrzucone: {k}: {v}")

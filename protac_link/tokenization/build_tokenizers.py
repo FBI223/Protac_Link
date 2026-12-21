@@ -37,10 +37,13 @@ SPAN_TOKENS = ["[SPAN_AUTO]"] + [f"[SPAN_{i}]" for i in range(1, 33)]
 # tokeny biologiczne używane tylko w fine-tuningu: klasa ligazy E3 i klasa celu białkowego (ANY = bez wskazania)
 BIO_TOKENS = ["[E3_CRBN]", "[E3_VHL]", "[E3_IAP]", "[E3_MDM2]", "[E3_OTHER]", "[E3_ANY]",
               "[TGT_KINASE]", "[TGT_NUCLEAR]", "[TGT_EPIGENETIC]", "[TGT_BCL2]", "[TGT_RAS_TF]", "[TGT_OTHER]", "[TGT_ANY]"]
-# Zarezerwowane (nieużywane w danych) - zostają w słowniku, bo usunięcie przesunęłoby identyfikatory wszystkich tokenów
-# i unieważniło wytrenowane modele.
+# Zarezerwowane - zostają w słowniku, bo usunięcie przesunęłoby identyfikatory wszystkich tokenów i unieważniło wytrenowane modele.
+# [POTENCY_*] są od teraz używane w fine-tuningu (kubełek DC50: common/protac_format.py, data.finetune_conditioning.use_potency_token);
+# [MW_*] i [LOGP_*] nadal nieużywane. NIE zmieniaj kolejności ani nie dopisuj tokenów w środku listy.
 RESERVED_TOKENS = ["[POTENCY_HIGH]", "[POTENCY_MED]", "[POTENCY_LOW]", "[POTENCY_UNK]",
                    "[MW_LOW]", "[MW_HIGH]", "[MW_UNK]", "[LOGP_LOW]", "[LOGP_HIGH]", "[LOGP_UNK]"]
+# Tokeny geometrii linkera ([DIST_n], [ANG_x], [SHAPE_x]) NIE są na tej liście celowo: tokenizer i pretraining zostają bez zmian. Dopisuje je na końcu słownika
+# train_utils.load_tokenizer, a fine-tuning rozszerza o nie embeddingi (load_pretrained).
 ALL_SPECIAL = BASE_SPECIAL + LENGTH_TOKENS + LINK_TOKENS + SPAN_TOKENS + BIO_TOKENS + RESERVED_TOKENS
 
 
