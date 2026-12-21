@@ -18,9 +18,27 @@ def abspath(rel):
 
 
 def load_config():
-    """Wczytuje config.yaml z korzenia projektu jako słownik."""
-    with open(ROOT / "config.yaml", encoding="utf-8") as f:
+    """Wczytuje config.yaml z korzenia projektu jako słownik. Zmienna środowiskowa PROTAC_CONFIG wskazuje inny plik (np. do porównań
+    z innymi danymi bez edycji config.yaml); ścieżki wewnątrz configu dalej są względem korzenia projektu."""
+    path = os.environ.get("PROTAC_CONFIG") or (ROOT / "config.yaml")
+    with open(path, encoding="utf-8") as f:
         return yaml.safe_load(f)
+
+
+def pretrain_path(cfg):
+    """
+    Plik pretrainingu, na którym uczy się pretrain.py i budują tokenizery: gdy data.pretrain_geometry.enabled, to wersja z tokenami geometrii linkera
+    (data/pretrain_geometry.py dopisuje je do data.pretrain_data), w przeciwnym razie zwykły data.pretrain_data.
+    """
+    d = cfg["data"]
+    g = d.get("pretrain_geometry") or {}
+    if not g.get("enabled", False):
+        return abspath(d["pretrain_data"])
+    path = abspath(g.get("output_file", "DATASETS/pretraining_dataset_geom.csv"))
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"data.pretrain_geometry.enabled = true, ale brak pliku {path}: uruchom `python -m protac_link.data.pretrain_geometry` "
+                                f"(po data_prep) albo ustaw enabled: false.")
+    return path
 
 
 def tokenizer_dir(name):

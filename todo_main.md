@@ -9,7 +9,7 @@ Zrobione:
 Do zrobienia, w tej kolejności:
 1. `python -m protac_link.data.prepare_finetune_data`, potem ablacja z nowym RUN_TAG (np. "v2"). Sprawdzić: czy `AUTO exact` i `AUTO top5` biją `baseline_nn`; czy `AUTO exact na nowych` jest > 0; ile daje dropout (`no_dropout` vs baza).
 2. Przeciek: ok. 15% testu ma warhead z Tanimoto >= 0,7 w train. Jeśli to przeszkadza, zmienić split na `warhead_scaffold` albo grupowanie po podobieństwie (cel + warhead), albo raportować wynik na podzbiorze testu o niskim podobieństwie.
-3. Dane: patenty (PROTAC_PATENTDB) ZROBIONE (`data.patents`, tylko train, po splicie na bazach; +22,5 tys. wierszy, val i test bez zmian). Do sprawdzenia w ablacji: czy patenty pomagają w AUTO (porównać `data.patents.enabled: true` i `false` z różnym RUN_TAG), bo patenty to ok. 52% train i mogą przesunąć domenę.
+3. Dane: patenty (PROTAC_PATENTDB) ZROBIONE (`data.patents`, tylko train, po splicie na bazach; +22,5 tys. wierszy, val i test bez zmian). SPRAWDZONE: patenty pogarszają AUTO (exact -1,4 pp, top-5 -2,2 pp; 2 ziarna, te same val/test) i poprawiają tylko ORACLE (+3,9 pp exact), więc domyślnie WYŁĄCZONE (`data.patents.enabled: false`). Możliwy kompromis do sprawdzenia: mniej patentów (np. `max_per_pair` 1-2) albo ważenie.
 4. Dominacja kilku linkerów w train: ograniczyć liczbę wystąpień albo ważyć próbki.
 5. Klasyfikator podpowiedzi jest słaby (długość ±1 29%, typ 52%, rozpiętość ±1 31%); poprawić albo użyć retrieval (linkery z podobnych warheadów jako wskazówka).
 6. Rygor statystyczny: 5 ziaren, korekta Holma, strojenie LR dla scratch (1e-4, 6e-4), sprawdzenie STOP_RULE="fixed".
