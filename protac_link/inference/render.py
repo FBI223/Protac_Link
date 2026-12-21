@@ -6,14 +6,12 @@ Nie potrzebuje modelu ani torcha, więc można przerysować gotowy wynik bez pon
     python -m protac_link.inference.render inference_runs/<nazwa>    # wskazany przebieg
 
 Wyniki w katalogu przebiegu:
-  report.html          samodzielny raport (obrazy wbudowane), układ (raport ma uczyć: można go czytać od góry do dołu bez znajomości projektu):
-                         1. Mini-wykład: zadanie, wejście i wyjście modelu, tokeny sterujące (tabela z wartościami), jak model powstał
-                            (pretraining -> fine-tuning, dane, dropout tokenów), tryby AUTO i ORACLE, jak model generuje (greedy / próbkowanie / pula /
-                            filtr / ranking), wyniki modelu z oceny na całym zbiorze testowym, co zmieniliśmy w projekcie
-                         2. Testy z inferencją: każdy test ma pytanie, metodę, oczekiwanie, wynik policzony z tego przebiegu i wniosek
-                            T1 bez wskazówek | T2 długość, typ, rozpiętość | T3 ORACLE | T4 geometria 3D | T5 potencja | T6 nowość i temperatura
-                         3. Przypadki: dla każdego dane wejściowe, tabela scenariuszy i szczegóły scenariuszy (z zmierzoną geometrią linkerów)
-                         4. Ograniczenia i słownik znaczków
+  report.html          samodzielny raport (obrazy wbudowane); wnioski na początku, szczegóły w dodatkach na końcu:
+                         1. Wnioski w skrócie: kilka kart z werdyktem (DZIAŁA / CZĘŚCIOWO / NIE DZIAŁA) i liczbami, co z tego wynika, czego nie wiemy
+                         2. Jak działa model (mini-wykład): zadanie, wejście i wyjście, tokeny, trening i dane, AUTO i ORACLE, generowanie i poziomy nowości, wyniki z całego testu
+                         Dodatek A: testy T1 bez wskazówek | T2 długość, typ, rozpiętość | T3 ORACLE | T4 geometria 3D | T5 potencja | T6 nowość i temperatura
+                                    (każdy: pytanie, metoda, oczekiwanie, wynik, wniosek) oraz zbiorcze podsumowanie scenariuszy
+                         Dodatek B: przypadki (wejście, scenariusze, zmierzona geometria, ranking)  |  C: ograniczenia  |  D: słownik znaczków i filtra
   cases/<id>.png       jeden rysunek na przypadek: wejście (warhead, ligand E3, linker z bazy) i wynik kluczowych scenariuszy
   scenario_summary.png cztery panele: poprawność, zgodność z tokenami, nowość, skuteczność filtra jakości (scenariusze wymiarów linkera)
   geometry_test.png    test T4: trafienie w żądaną geometrię z żądaniem i bez (linia bazowa = scenariusz auto)
@@ -340,6 +338,12 @@ tr:nth-child(even) td{background:#fafbfc}
 .test h3{margin:12px 0 8px;font-size:22px} .tid{background:#191919;color:#fff;border-radius:6px;padding:1px 9px;margin-right:8px;font-size:18px}
 .tgrid{display:grid;grid-template-columns:130px 1fr;gap:8px 16px;margin:8px 0} .tlab{font-weight:700;color:#555;font-size:14px;text-transform:uppercase;letter-spacing:.03em}
 .tres{margin:14px 0;padding:12px 14px;background:#f6f8fb;border-radius:8px} .tcon{margin:8px 0 2px;padding:10px 14px;border:2px solid #257de0;border-radius:8px;background:#f2f7fe}
+.vgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:14px;margin:14px 0}
+.vcard{background:#fff;border:1px solid #dde0e5;border-radius:10px;padding:14px 18px} .vcard p{margin:6px 0;font-size:15.5px}
+.vh{display:flex;gap:10px;align-items:center;margin-bottom:4px;font-size:17px} .more{font-size:13.5px;color:#257de0}
+.verd{font-size:12px;font-weight:700;border-radius:5px;padding:2px 8px;color:#fff;letter-spacing:.03em;white-space:nowrap}
+.verd.ok{background:#0a7d2c} .verd.part{background:#9a6200} .verd.no{background:#c0282a}
+h2.appx{margin-top:80px;border-bottom-color:#9aa0a6;color:#444}
 .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin:12px 0}
 .stat{background:#f6f8fb;border:1px solid #dde0e5;border-radius:10px;padding:12px 14px} .sv{font-size:30px;font-weight:700;color:#191919} .sl{font-size:14.5px;font-weight:600}
 .sh{font-size:13px;color:#666;margin-top:2px}
@@ -573,7 +577,7 @@ def glossary_html(data, cases):
     n_pool = meta.get("candidates") or meta["samples"]
     sa_max = meta.get("sa_max", "?")
     return f"""
-<p class="note">Objaśnienie PROTAC-u, tokenów i sposobów generowania jest w części 1 (mini-wykład). Tu zostaje to, co potrzebne do czytania kart wyników.</p>
+<p class="note">Objaśnienie PROTAC-u, tokenów i sposobów generowania jest w części 2 (mini-wykład). Tu zostaje to, co potrzebne do czytania kart wyników.</p>
 <h4>Scenariusze użyte w tym przebiegu</h4>{scenarios_table(cases)}
 
 <h3>Znaczki na kartach wyników</h3>
@@ -605,12 +609,14 @@ def write_html(data, df, summary_png, path, geom_png=None, temp_png=None):
     meta = data["meta"]
     cases = data["cases"]
     img = data_uri(summary_png)
-    nav = ("<nav><b>Inferencja</b><a href='#wyklad'>1. Mini-wykład</a><a href='#testy'>2. Testy</a>"
+    nav = ("<nav><b>Inferencja</b><a href='#wnioski'>1. Wnioski</a><a href='#wyklad'>2. Jak działa model</a>"
+           "<span>Dodatki:</span><a href='#testy'>A. Testy</a>"
            "<span>(" + " ".join(f"<a href='#{t}'>{t}</a>" for t, _ in RS.TESTS) + ")</span>"
-           "<a href='#przypadki'>3. Przypadki:</a>" + "".join(f"<a href='#{c['id']}'>{c['id']} ({html.escape(c['target_name'] or c['tgt_class'])})</a>" for c in cases) +
-           "<a href='#ograniczenia'>4. Ograniczenia</a></nav>")
+           "<a href='#przypadki'>B. Przypadki:</a>" + "".join(f"<a href='#{c['id']}'>{c['id']} ({html.escape(c['target_name'] or c['tgt_class'])})</a>" for c in cases) +
+           "<a href='#ograniczenia'>C. Ograniczenia</a><a href='#slownik'>D. Słownik</a></nav>")
     skipped = meta.get("skipped_scenarios") or []
     skip_note = (f'<p class="note"><b>Pominięte scenariusze:</b> {html.escape(", ".join(skipped))} (ten model nie zna potrzebnych tokenów).</p>' if skipped else "")
+    summary = RS.summary_html(data, cases, df)
     lecture = RS.lecture_html(data, cases, token_chips, ANATOMY_SVG, role_legend_html())
     tests = RS.tests_html(data, cases, df, token_chips)
     tests = tests.replace("__GEOM_PNG__", data_uri(geom_png)).replace("__TEMP_PNG__", data_uri(temp_png))
@@ -618,9 +624,12 @@ def write_html(data, df, summary_png, path, geom_png=None, temp_png=None):
     head = f"""<h1>Inferencja modelu {html.escape(meta['model'])}</h1>
 <div class="meta">podział danych: {meta['split']} · ziarno {meta['seed']} · {len(cases)} przypadków · pula do rankingu: {meta.get('candidates', '–')} kandydatów na scenariusz ·
 filtr SA ≤ {meta.get('sa_max', '–')} · {meta['date']}</div>
-<p class="note">Raport ma dwie funkcje: <b>uczy</b>, jak działa model (część 1 to mini-wykład od zera) i <b>pokazuje</b>, co model robi z konkretnymi cząsteczkami i czy reaguje na
-tokeny sterujące (część 2: testy T1-T6, część 3: szczegóły przypadków). Część 4 mówi, czego z tego raportu nie wolno wnioskować.</p>{skip_note}
+<p class="note">Układ raportu: <b>1. Wnioski</b> (kilka kart z odpowiedziami), <b>2. Jak działa model</b> (mini-wykład od zera), a na końcu <b>dodatki ze szczegółami</b>:
+A. testy T1-T6, B. przypadki, C. ograniczenia, D. słownik.</p>{skip_note}
+{summary}
 {lecture}
+<h2 class="appx" id="dodatki">Dodatki: szczegółowe wyniki</h2>
+<p class="note">Poniżej są szczegóły, na których opierają się wnioski z części 1. Nie trzeba ich czytać po kolei.</p>
 {tests}
 <h3 id="podsumowanie">Zbiorcze podsumowanie scenariuszy topologii (T1-T3)</h3>
 <div class="panel"><b>Najważniejsze</b>{findings(dim) if len(dim) else ""}</div>
@@ -631,11 +640,11 @@ Scenariusze geometrii i potencji mają własne testy (T4, T5).</p>
 <h4>Tabela wszystkich scenariuszy</h4>{df_html(df)}
 <p class="note">Najedź na nagłówek kolumny, żeby zobaczyć jej definicję. Greedy = jeden najbardziej prawdopodobny wynik; Próbki = wyniki losowane; Pula po filtrze =
 odsetek kandydatów, którzy przeszli filtr jakości. – oznacza brak danych (np. tokenu nie podano w tym scenariuszu).</p>
-<h2 id="przypadki">3. Przypadki</h2>
+<h2 id="przypadki">Dodatek B. Przypadki</h2>
 <p class="note">Dla każdego przypadku: wejście, przegląd scenariuszy w tabeli, a niżej szczegóły każdego scenariusza (tokeny z objaśnieniem, wynik greedy, geometria zmierzona z
 konformerów, a dla kluczowych scenariuszy ranking po filtrze i rozwijana lista próbek).</p>"""
     body = "\n".join(case_html(c, meta) for c in cases)
-    tail = RS.limits_html(data) + '<h2 id="slownik">5. Słownik znaczków i filtr jakości</h2>' + glossary_html(data, cases)
+    tail = RS.limits_html(data) + '<h2 id="slownik">Dodatek D. Słownik znaczków i filtr jakości</h2>' + glossary_html(data, cases)
     with open(path, "w", encoding="utf-8") as f:
         f.write(f"<!DOCTYPE html><html lang='pl'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
                 f"<title>Inferencja {html.escape(meta['model'])}</title><style>{CSS}</style></head><body>{nav}<main>{head}{body}{tail}</main></body></html>")

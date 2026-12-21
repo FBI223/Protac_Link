@@ -23,7 +23,7 @@ python -m protac_link.inference.render                                  # przery
 ```
 
 Pełny domyślny przebieg (6 przypadków, ok. 20 scenariuszy na przypadek, pula 50, test temperatury) trwa ok. 1,5 minuty na GPU. Ustawienia domyślne są na górze `infer.py`
-(`MODEL`, `N_CASES`, `SCENARIOS`, `SAMPLES`, `CANDIDATES` = pula do rankingu, `SA_MAX`, `RANK_TOP`, `TEMPERATURE`, `TOP_P`, `SEED`, `GEOM_PROCS`, `TEMPS`...),
+(`MODEL`, `N_CASES`, `SCENARIOS`, `SAMPLES`, `CANDIDATES` = pula do rankingu, `SA_MAX`, `RANK_TOP`, `TEMPERATURE` (domyślnie 1,3, top-p 0,95: wybrane testem `analysis/novelty_sweep`, daje ok. 2,6x więcej użytecznych nowych linkerów niż T=1,0 za ok. 3 pp sensowności; przy wyższej T ranking po częstości w puli traci znaczenie, bo powtórzeń prawie nie ma), `TOP_P`, `SEED`, `GEOM_PROCS`, `TEMPS`...),
 a parametry wywołania nadpisują je (`--help` pokazuje wszystkie).
 
 ## Co model zna: wykrywanie tokenów

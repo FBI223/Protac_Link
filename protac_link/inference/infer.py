@@ -54,7 +54,7 @@ i porównujemy ją z żądaniem z tokenów ("czy model spełnił żądanie [DIST
 TEST TEMPERATURY (sekcja "temperature_test" w results.json): dla scenariusza auto losujemy TEMP_SAMPLES linkerów w kilku temperaturach i liczymy, ile RÓŻNYCH
 sensownych i NOWYCH (spoza train) linkerów daje model, wobec beam search; to ten sam pomiar co sekcja 1e w raporcie finetune.py.
 
-JAK OKREŚLAMY, CZY LINKER JEST NOWY (pola `novel` i `strict` w results.json, sekcje w raporcie: 1.6, T1, T6, znaczki na kartach):
+JAK OKREŚLAMY, CZY LINKER JEST NOWY (pola `novel` i `strict` w results.json, sekcje w raporcie: 2.6, T1, T6, znaczki na kartach):
   1. Normalizacja: każdy wygenerowany SMILES jest kanonizowany bez stereochemii (`common.chem.canon`), więc ta sama cząsteczka zapisana inaczej liczy się jako jedna. Linkery niepoprawne
      (zły SMILES, nie dwie gwiazdki) w ogóle nie są oceniane pod kątem nowości.
   2. „nowy” (pole `novel`, liczy `generation.check_sample`): kanoniczny linker NIE występuje w zbiorze TRAIN fine-tuningu. To miara łagodna.
@@ -105,7 +105,7 @@ SAMPLES = 4                   # ile wyników pokazać na scenariusz: 1 zachłann
 CANDIDATES = 50               # (50: ustawienie sprawdzone w analysis/generation_compare.py) wielkość puli kandydatów na scenariusz (1 zachłanny + próbkowane) do filtra i rankingu; 1 = bez rankingu
 SA_MAX = 4.0                  # filtr: linker z SA score powyżej tej wartości odpada (typowe linkery PROTAC mają SA ok. 2)
 RANK_TOP = 10                 # (10 jak w generation_compare) ile najlepszych kandydatów po filtrze pokazać w rankingu
-TEMPERATURE = 1.0             # temperatura próbkowania (wyższa = bardziej różnorodnie, ale więcej błędów)
+TEMPERATURE = 1.3             # temperatura próbkowania puli kandydatów (wyższa = więcej nowych linkerów, ale mniej sensownych); 1,3 wybrane testem analysis/novelty_sweep (ok. 2,6x więcej użytecznych nowych niż przy 1,0 za ok. 3 pp sensowności)
 TOP_P = 0.95
 SEED = 0
 DEFAULT_LENGTH = 10           # długość używana, gdy przypadek własny nie ma prawdziwego linkera

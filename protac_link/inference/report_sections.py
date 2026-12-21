@@ -285,19 +285,19 @@ def lecture_html(data, cases, token_chips, anatomy_svg, role_legend):
     n_tr, n_va, n_te = info.get("train_rows"), info.get("val_rows"), info.get("test_rows")
     fmt = lambda v: "–" if v is None else f"{v:,}".replace(",", " ")
 
-    parts = ['<h2 id="wyklad">1. Mini-wykład: co to jest i jak działa</h2>',
-             '<p class="note">Ta część tłumaczy model od zera. Jeśli znasz projekt, przejdź od razu do części 2 (testy). '
+    parts = ['<h2 id="wyklad">2. Jak działa model (mini-wykład)</h2>',
+             '<p class="note">Ta część tłumaczy model od zera. Jeśli znasz projekt, przejdź od razu do dodatku A (szczegółowe testy). '
              'Wszystkie liczby w ramkach i tabelach pochodzą z tego przebiegu albo z oceny modelu na całym zbiorze testowym (wyraźnie opisane).</p>']
 
-    # 1.1 zadanie
-    parts.append(f'<h3 id="w-zadanie">1.1 Zadanie: zaprojektować linker</h3>'
+    # 2.1 zadanie
+    parts.append(f'<h3 id="w-zadanie">2.1 Zadanie: zaprojektować linker</h3>'
                  '<p>PROTAC to cząsteczka, która łączy białko, które chcemy usunąć z komórki, z enzymem (ligazą E3) oznaczającym białka do rozkładu. '
                  'Ma trzy części: <b>warhead</b> (wiąże białko docelowe), <b>ligand E3</b> (wiąże ligazę) i <b>linker</b> łączący obie. '
                  'Warhead i ligand E3 zwykle znamy, a <b>dobór linkera jest trudny</b>: jego długość, sztywność i kształt decydują, czy białko i ligaza zbliżą się '
                  'we właściwy sposób. <b>Nasz model dostaje warhead i ligand E3 i generuje linker.</b></p>'
                  f'<div class="panel">{anatomy_svg}{role_legend}</div>')
 
-    # 1.2 wejście i wyjście
+    # 2.2 wejście i wyjście
     ex_html = ""
     if case and sc:
         g = sc["samples"][0]
@@ -308,7 +308,7 @@ def lecture_html(data, cases, token_chips, anatomy_svg, role_legend):
                    f'<pre class="io">{esc(sc["input"])}</pre>'
                    f'<p class="note">Wyjście modelu to SMILES linkera z dwiema gwiazdkami (po jednej na każdy koniec), tu wynik zachłanny:</p>'
                    f'<pre class="io out">{esc(g["linker"])}</pre>')
-    parts.append('<h3 id="w-io">1.2 Wejście i wyjście modelu</h3>'
+    parts.append('<h3 id="w-io">2.2 Wejście i wyjście modelu</h3>'
                  '<div class="flow"><div><b>Wejście</b>tokeny sterujące + warhead* + &lt;SEP&gt; + ligand E3*</div>'
                  '<div><b>Model (BART)</b>koder czyta wejście, dekoder pisze linker znak po znaku</div>'
                  '<div><b>Wyjście</b>SMILES linkera z dwoma *, np. <code>*CCOCCN(*)C</code></div>'
@@ -316,7 +316,7 @@ def lecture_html(data, cases, token_chips, anatomy_svg, role_legend):
                  '<p><b>Dlaczego tokeny?</b> Bez nich model zwracałby zawsze „typowy” linker. Tokeny pozwalają <i>zamówić</i> cechy linkera '
                  '(np. długość 11, typ PEG, odległość 10 Å), a gdy nic nie zamawiamy, są neutralne (<code>AUTO</code>) i model wybiera sam.</p>')
 
-    # 1.3 tokeny
+    # 2.3 tokeny
     rows = [
         ("<code>[L_n]</code>", "długość", "liczba atomów ciężkich linkera (bez wodorów i *)", "licznik atomów z prawdziwego linkera", "tak (zawsze)"),
         ("<code>[LINK_x]</code>", "typ", "PEG, ALKYL, CYCLIC lub LINEAR", "reguły na składzie łańcucha (linker_type)", "tak (zawsze)"),
@@ -332,19 +332,19 @@ def lecture_html(data, cases, token_chips, anatomy_svg, role_legend):
         ("<code>[E3_x]</code>, <code>[TGT_x]</code>", "klasa ligazy / celu", "CRBN, VHL, ...; KINASE, NUCLEAR, ...", "z nazw w bazach",
          "nie: wyłączone, bo dawały tylko szum"),
     ]
-    parts.append('<h3 id="w-tokeny">1.3 Tokeny sterujące: co można „zamówić”</h3>'
+    parts.append('<h3 id="w-tokeny">2.3 Tokeny sterujące: co można „zamówić”</h3>'
                  '<p>Każdy token ma wartość neutralną (<code>AUTO</code>, <code>UNK</code>), która znaczy „bez wskazówki”. Tokeny długości, typu i rozpiętości '
                  'opisują topologię linkera (2D), a tokeny geometrii opisują jego kształt w przestrzeni (3D). Ostatnia kolumna mówi, czy <b>ten model</b> je zna.</p>' +
                  table(["Token", "Co opisuje", "Wartości", "Skąd w danych", "Zna go ten model?"], [list(r) for r in rows], left=5) +
                  '<p class="note">Geometria jest liczona dla <b>samego linkera</b> (bez warheadu i ligandu E3), więc opisuje jego własny kształt, a nie kształt całego PROTAC-u. '
                  'To przybliżenie: w prawdziwym kompleksie linker układa się inaczej niż w próżni.</p>')
 
-    # 1.4 trening
+    # 2.4 trening
     do = info.get("token_dropout")
     do_all = info.get("token_dropout_all")
     st = info.get("steering_only_fraction")
     patents = "włączone" if info.get("patents") else "wyłączone"
-    parts.append('<h3 id="w-trening">1.4 Jak model powstał: dwa etapy treningu</h3>'
+    parts.append('<h3 id="w-trening">2.4 Jak model powstał: dwa etapy treningu</h3>'
                  '<div class="grid2"><div class="def"><h4>Etap 1: pretraining</h4><p>Model uczy się „chemii linkerów” na ok. 50 tys. linkerów z ChEMBL, '
                  'bez tokenów i bez informacji o PROTAC-ach. Zadanie: uzupełnić linker, mając warhead i ligand E3 (albo ich fragmenty). '
                  'Po tym etapie model zna składnię SMILES i typowe motywy, ale nie wie, co to „długość 11” ani „odległość 10 Å”.</p></div>'
@@ -361,16 +361,16 @@ def lecture_html(data, cases, token_chips, anatomy_svg, role_legend):
                  f'<li>w pozostałych każdy token jest niezależnie neutralny z prawdopodobieństwem {pct(100 * do) if do is not None else "–"}.</li></ul>'
                  '<p>Zbiory walidacyjny i testowy mają zawsze komplet prawdziwych tokenów (potem sami je ukrywamy albo ujawniamy, patrz niżej).</p>')
 
-    # 1.5 AUTO / ORACLE
-    parts.append('<h3 id="w-tryby">1.5 Dwa tryby oceny: AUTO i ORACLE</h3>'
+    # 2.5 AUTO / ORACLE
+    parts.append('<h3 id="w-tryby">2.5 Dwa tryby oceny: AUTO i ORACLE</h3>'
                  '<div class="grid2"><div class="def"><h4>AUTO = uczciwy wynik główny</h4><p>Wszystkie tokeny neutralne: tak działa użytkownik, który nie wie, '
                  'jakiego linkera chce. Pytanie: czy model odgadnie linker z samych warheadu i ligandu E3? <b>To jest główna miara jakości.</b></p></div>'
                  '<div class="def"><h4>ORACLE = górna granica</h4><p>Tokeny wzięte z prawdziwego linkera (długość, typ, geometria, ...). To <b>nie jest wynik generatora</b>, '
                  'bo użytkownik takich tokenów nie zna. Pokazuje, ile model potrafi, gdy dostanie komplet wskazówek: im większa różnica AUTO vs ORACLE, tym więcej '
                  'daje wiedza o linkerze.</p></div></div>')
 
-    # 1.6 generowanie
-    parts.append('<h3 id="w-gen">1.6 Jak model generuje linkery</h3>'
+    # 2.6 generowanie
+    parts.append('<h3 id="w-gen">2.6 Jak model generuje linkery</h3>'
                  '<p>Dekoder produkuje linker znak po znaku: w każdym kroku model daje rozkład prawdopodobieństwa następnego znaku. Różne sposoby wyboru z tego rozkładu '
                  'dają różne wyniki:</p>'
                  '<div class="grid2">'
@@ -401,9 +401,9 @@ def lecture_html(data, cases, token_chips, anatomy_svg, role_legend):
                  '<li><b>Zliczanie.</b> Po <i>różnych</i> kanonicznych linkerach na zapytanie (powtórzenia w puli liczą się raz), potem średnio po zapytaniach; „zapytania z …” to odsetek '
                  'zapytań z co najmniej jednym takim linkerem.</li></ol>'
                  '<p class="note">„Nowy” znaczy nowy tylko względem wymienionych zbiorów, a nie względem całej literatury ani wszystkich znanych PROTAC-ów. Tę samą miarę liczy ocena '
-                 'na całym zbiorze testowym (<code>finetune.py</code>, część 1.7), więc liczby z raportu i z oceny są porównywalne.</p>')
+                 'na całym zbiorze testowym (<code>finetune.py</code>, część 2.7), więc liczby z raportu i z oceny są porównywalne.</p>')
 
-    # 1.7 wyniki modelu
+    # 2.7 wyniki modelu
     cards = "".join([
         eval_card(ev, "test_auto_exact", "AUTO: dokładne trafienie (top-1)", "baza referencyjna (najbliższy linker): " + pct(ev.get("test_baseline_nn_exact"), 1)),
         eval_card(ev, "test_auto_top5", "AUTO: prawdziwy linker w top-5", "najbliższy linker z train: " + pct(ev.get("test_baseline_nn_top5"), 1)),
@@ -418,20 +418,20 @@ def lecture_html(data, cases, token_chips, anatomy_svg, role_legend):
                   "</tr>"
                   for k, lab in (("beam", "beam search (10)"), ("t07", "próbkowanie T=0,7"), ("t10", "próbkowanie T=1,0"), ("t13", "próbkowanie T=1,3"))
                   if ev.get(f"test_nov_{k}_novel") is not None)
-    parts.append('<h3 id="w-wyniki">1.7 Jak dobry jest ten model: wyniki na całym zbiorze testowym</h3>'
+    parts.append('<h3 id="w-wyniki">2.7 Jak dobry jest ten model: wyniki na całym zbiorze testowym</h3>'
                  '<p class="note">Poniższe liczby pochodzą z pełnej oceny (<code>finetune.py</code>) na całym zbiorze testowym, a nie z kilku przypadków poniżej. '
                  'To jedyne liczby, na których wolno opierać twierdzenia o modelu.</p>' +
                  (f'<div class="stats">{cards}</div>' if cards else '<p class="note">Brak pliku z wynikami oceny dla tego modelu.</p>') +
                  ('<h4>Nowe linkery z próbkowania (średnio na zapytanie)</h4><table><tr><th>Sposób generowania</th><th>Sensowne</th><th>Różne sensowne</th>'
                   '<th>Nowe (spoza train)</th><th>Zapytania z nowym</th>' + ('<th>Ściśle nowe</th><th>Daleko od train</th><th>Zapytania z „daleko”</th>' if strict_ev else "") +
-                  f'</tr>{nov}</table>' + ('<p class="note">Kolumny „ściśle nowe” i „daleko” to ostrzejsza miara nowości (patrz 1.6): bez linkerów z val, test i pretreningu, a „daleko” dodatkowo '
+                  f'</tr>{nov}</table>' + ('<p class="note">Kolumny „ściśle nowe” i „daleko” to ostrzejsza miara nowości (patrz 2.6): bez linkerów z val, test i pretreningu, a „daleko” dodatkowo '
                                            'wymaga Tanimoto &lt; 0,7 do najbliższego linkera z train.</p>' if strict_ev else "") if nov else "") +
                  '<p><b>Uczciwie o ograniczeniu:</b> dokładne trafienie w nowy, nieznany linker w trybie AUTO wynosi 0%, a podobieństwo najlepszej propozycji do zbioru treningowego jest '
                  f'bardzo wysokie ({pct(ev.get("test_auto_train_sim"), 0)}). Model więc w dużej mierze <b>wybiera linkery znane z danych</b>, a nowe pojawiają się głównie przy próbkowaniu. '
                  'Mimo to wyraźnie bije prosty punkt odniesienia (najbliższy linker z train), więc uczy się czegoś ponad zapamiętywanie par.</p>')
 
-    # 1.8 zmiany
-    parts.append('<h3 id="w-zmiany">1.8 Co zmieniliśmy w projekcie (od ostatnich commitów)</h3><ul class="how">'
+    # 2.8 zmiany
+    parts.append('<h3 id="w-zmiany">2.8 Co zmieniliśmy w projekcie (od ostatnich commitów)</h3><ul class="how">'
                  '<li><b>Geometria 3D linkera</b> jako nowe tokeny <code>[DIST_n] [ANG_x] [SHAPE_x]</code>: obliczana z konformerów samego linkera i dodana do danych fine-tuningu (pretraining bez zmian).</li>'
                  '<li><b>Potencja DC50</b> jako token <code>[POTENCY_x]</code> (HIGH / MED / LOW / UNK), z baz publicznych.</li>'
                  '<li><b>Tryb „same tokeny sterujące”</b>: w części przykładów treningowych neutralne są tylko długość, typ i rozpiętość, a geometria i potencja zostają; '
@@ -452,7 +452,7 @@ def tests_html(data, cases, df, token_chips):
     meta = data["meta"]
     ev = meta.get("info", {}).get("eval", {})
     slope = ev.get("test_dist_slope_req")
-    out = ['<h2 id="testy">2. Testy z inferencją</h2>',
+    out = ['<h2 id="testy">Dodatek A. Szczegółowe testy z inferencją</h2>',
            '<p class="note">Każdy test ma ten sam układ: <b>pytanie</b>, <b>metoda</b>, <b>oczekiwanie</b> (zanim spojrzymy na liczby), <b>wynik</b> i <b>wniosek</b>. '
            'Wyniki dotyczą tylko przypadków z tego przebiegu '
            f'({len(cases)} par warhead + ligand E3 ze zbioru testowego, po jednej na klasę celu), więc to ilustracja zachowania modelu, a nie pomiar statystyczny. '
@@ -588,7 +588,7 @@ def tests_html(data, cases, df, token_chips):
             + '<p class="note">Zgodność puli 100% = identyczny zestaw linkerów jak bez żądania. Nie mamy w tym raporcie predyktora DC50, więc <b>nie umiemy ocenić, czy wynik jest naprawdę '
               'bardziej „potentny”</b>: widać tylko, czy token cokolwiek zmienia.</p>',
             f"<p>Żądanie potencji zmienia wynik zachłanny średnio w {pct(diff)} przypadków, a pula pokrywa się z pulą bez żądania w {pct(_mean([r['jaccard'] for r in prow]))}. " +
-            (f"Pełna ocena na zbiorze testowym (część 1.7): dokładne trafienie z prawdziwym kubełkiem potencji {pct(ev['test_pot_exact_true'], 1)}, z błędnym "
+            (f"Pełna ocena na zbiorze testowym (część 2.7): dokładne trafienie z prawdziwym kubełkiem potencji {pct(ev['test_pot_exact_true'], 1)}, z błędnym "
              f"{pct(ev['test_pot_exact_wrong'], 1)}, " + ("czyli token <b>nie poprawia</b> trafienia w prawdziwy linker. "
                                                            if ev["test_pot_exact_true"] - ev["test_pot_exact_wrong"] < 1.0 else "czyli token ma mierzalny wpływ. ")
              if ev.get("test_pot_exact_true") is not None and ev.get("test_pot_exact_wrong") is not None else "") +
@@ -627,7 +627,7 @@ def tests_html(data, cases, df, token_chips):
 def limits_html(data):
     """Część 4: ograniczenia (uczciwie) i wskazówki, jak powtórzyć test."""
     ev = data["meta"].get("info", {}).get("eval", {})
-    return ('<h2 id="ograniczenia">4. Ograniczenia: czego ten raport NIE pokazuje</h2><ul class="how">'
+    return ('<h2 id="ograniczenia">Dodatek C. Ograniczenia: czego ten raport NIE pokazuje</h2><ul class="how">'
             '<li><b>Mała liczba przypadków.</b> Testy T1-T6 dotyczą kilku par warhead + E3, więc ilustrują zachowanie, a nie mierzą go statystycznie. '
             'Pomiar na całym zbiorze testowym jest w części 1.7, a porównanie wariantów modelu (ablacja) w katalogu <code>ablation_runs_*</code>.</li>'
             '<li><b>Nowość to nie jakość.</b> „Nowy sensowny linker” przeszedł filtr chemiczny (poprawny SMILES, długość i SA w zakresie, bez PAINS w linkerze). '
@@ -641,3 +641,95 @@ def limits_html(data):
             'Sterowanie odległością jest częściowe, kąt i kształt słabsze.</li>'
             '<li><b>Potencja nie steruje.</b> Token potencji jest eksperymentalny (mało przykładów z DC50, brak predyktora do weryfikacji).</li>'
             '<li><b>Jedno ziarno.</b> Różnice rzędu 1-2 punktów procentowych między wariantami modelu mieszczą się w szumie.</li></ul>')
+
+
+# ----------------------------------------------------------------------
+# Wnioski na początku raportu (krótkie karty z werdyktem; szczegóły w dodatkach)
+# ----------------------------------------------------------------------
+def _card(kind, label, title, text, link=None, link_text=None):
+    """Karta wniosku: werdykt słowami (kolor nie jest jedyną informacją), tytuł, 1-2 zdania i odnośnik do szczegółów."""
+    more = f'<a class="more" href="#{link}">szczegóły: {link_text or link}</a>' if link else ""
+    return f'<div class="vcard"><div class="vh"><span class="verd {kind}">{label}</span><b>{esc(title)}</b></div><p>{text}</p>{more}</div>'
+
+
+def summary_html(data, cases, df):
+    """
+    Część 1 raportu: wnioski w skrócie. Każda karta ma werdykt (DZIAŁA / CZĘŚCIOWO / NIE DZIAŁA) wyliczony z liczb według stałych progów i jedno-dwa zdania z tymi liczbami.
+    Liczby ogólne (jakość modelu, potencja, nachylenie odległości) pochodzą z pełnej oceny na zbiorze testowym (`finetune.py`), a liczby z tego przebiegu dotyczą kilku przypadków.
+    """
+    ev = data["meta"].get("info", {}).get("eval", {})
+    cards = []
+
+    # jakość ogólna wobec punktu odniesienia
+    if ev.get("test_auto_top5") is not None and ev.get("test_baseline_nn_top5") is not None:
+        t5, b5 = ev["test_auto_top5"], ev["test_baseline_nn_top5"]
+        kind, label = ("ok", "LEPSZY") if t5 > 1.5 * b5 else (("part", "NIEZNACZNIE") if t5 > b5 else ("no", "GORSZY"))
+        cards.append(_card(kind, label, "Czy model bije prosty punkt odniesienia?",
+                           f"Bez żadnych wskazówek prawdziwy linker jest w pierwszych 5 propozycjach w {pct(t5, 1)} przypadków, a prosty punkt odniesienia "
+                           f"(najbliższy linker z danych) trafia w {pct(b5, 1)}. Dokładne trafienie to {pct(ev.get('test_auto_exact'), 1)} wobec {pct(ev.get('test_baseline_nn_exact'), 1)}. "
+                           "Liczby z całego zbioru testowego.", "w-wyniki", "część 2.7"))
+
+    # długość, typ, rozpiętość
+    t2 = [r for r in df.itertuples() if group_of(r.scenariusz) == "T2"]
+    if t2:
+        avg = {"długość": _mean([r.greedy_len_ok for r in t2]), "typ": _mean([r.greedy_type_ok for r in t2]), "rozpiętość": _mean([r.greedy_span_ok for r in t2])}
+        avg = {k: v for k, v in avg.items() if np.isfinite(v)}
+        m = _mean(list(avg.values()))
+        kind, label = ("ok", "DZIAŁA") if m >= 80 else (("part", "CZĘŚCIOWO") if m >= 50 else ("no", "NIE DZIAŁA"))
+        cards.append(_card(kind, label, "Długość, typ i rozpiętość linkera",
+                           "Gdy o to prosimy, wynik zgadza się z zamówieniem w: " + ", ".join(f"{k} {pct(v)}" for k, v in avg.items()) +
+                           " przypadków (wynik zachłanny, średnia po scenariuszach tego przebiegu).", "T2"))
+
+    # geometria
+    grows = geometry_rows(cases)
+    main = [r for r in grows if r["feature"] in ("odległość (przedział 2 Å)", "kąt (klasa 1-4)", "kształt")]
+    dist_main = [r for r in main if r["feature"].startswith("odległość")]
+    if dist_main:
+        d_dist = _mean([r["hit"] - r["base"] for r in dist_main])
+        trend = [v for nm, v, _ in dist_trend(cases) if nm != "auto"]
+        mono = len(trend) >= 3 and all(trend[i] < trend[i + 1] for i in range(len(trend) - 1))
+        slope = ev.get("test_dist_slope_req")
+        kind, label = ("ok", "DZIAŁA") if d_dist >= 10 else (("part", "SŁABO") if d_dist >= 3 else ("no", "NIE DZIAŁA"))
+        cards.append(_card(kind, label, "Geometria 3D (odległość, kąt, kształt)",
+                           f"Trafienie w żądaną odległość jest średnio o {d_dist:+.0f} pp wyższe niż bez żądania" +
+                           (f"; na całym zbiorze testowym nachylenie wynosi {slope:.2f} (1 = pełne sterowanie, 0 = brak)" if slope is not None else "") +
+                           (". Średnia zmierzona odległość nie rośnie równo z żądaniem." if not mono and len(trend) >= 3 else "."), "T4"))
+
+    # potencja
+    if ev.get("test_pot_exact_true") is not None and ev.get("test_pot_exact_wrong") is not None:
+        a_, b_ = ev["test_pot_exact_true"], ev["test_pot_exact_wrong"]
+        kind, label = ("ok", "DZIAŁA") if a_ - b_ >= 3 else (("part", "SŁABO") if a_ - b_ >= 1 else ("no", "NIE DZIAŁA"))
+        cards.append(_card(kind, label, "Potencja degradacji (DC50)",
+                           f"Dokładne trafienie z prawdziwym kubełkiem potencji to {pct(a_, 1)}, a z błędnym {pct(b_, 1)}: " +
+                           ("token niesie informację." if a_ - b_ >= 1 else "token nic nie zmienia. Nie mamy też predyktora DC50, żeby sprawdzić, czy wynik jest potentniejszy.") +
+                           " Mało przykładów (ok. 16% danych ma pomiar).", "T5"))
+
+    # nowość
+    a = pool_stats(cases, "auto")
+    if a["cases"]:
+        txt = (f"Przy próbkowaniu model proponuje średnio {num(a['unique_novel'], 1)} nowych (spoza train) linkerów na zapytanie. ")
+        if a["has_strict"]:
+            txt += (f"Ściśle nowych (nie ma też w val, teście ani pretreningu) jest {num(a['unique_new'], 1)}, a „daleko” od znanych (Tanimoto &lt; 0,7) tylko {num(a['unique_far'], 1)}. "
+                    "Większość nowości to warianty znanych linkerów.")
+        cards.append(_card("part", "CZĘŚCIOWO", "Czy powstają naprawdę nowe linkery?", txt, "T6"))
+
+    # ORACLE vs AUTO
+    p = pool_stats(cases, "pelne")
+    if ev.get("test_exact") is not None and ev.get("test_auto_exact") is not None:
+        cards.append(_card("ok", "DZIAŁA", "Co daje komplet wskazówek (ORACLE)?",
+                           f"Z prawdziwymi tokenami dokładne trafienie rośnie z {pct(ev['test_auto_exact'], 1)} (bez wskazówek) do {pct(ev['test_exact'], 1)}. "
+                           "To górna granica, a nie wynik generatora: użytkownik zwykle nie zna tych wartości.", "T3"))
+    elif p["cases"]:
+        cards.append(_card("ok", "DZIAŁA", "Co daje komplet wskazówek (ORACLE)?",
+                           f"Z kompletem tokenów wynik zachłanny odtwarza linker z bazy w {pct(p['greedy_ref'])} przypadków.", "T3"))
+
+    todo = ('<div class="panel"><b>Co z tego wynika</b><ul class="how">'
+            '<li>Jeśli wiesz, jakiej długości i typu linkera chcesz, model da linker zgodny z tym zamówieniem. To najpewniejsze zastosowanie.</li>'
+            '<li>Geometrię 3D traktuj jako wskazówkę pomocniczą (działa słabo i nie jest jeszcze sprawdzona poza próbą), a potencji nie używaj do sterowania.</li>'
+            '<li>Nowych linkerów szukaj przez próbkowanie (wyższa temperatura), ale to propozycje do dalszej weryfikacji: filtr sprawdza chemię, a nie skuteczność.</li></ul></div>')
+    warn = ('<div class="panel"><b>Czego te wnioski nie mówią</b><ul class="how">'
+            f'<li>Testy z tego przebiegu dotyczą {len(cases)} par warhead + ligand E3, więc ilustrują zachowanie, a nie mierzą go statystycznie. Pełny pomiar jest w części 2.7.</li>'
+            '<li>Nie sprawdzaliśmy żadnego linkera dokowaniem ani eksperymentem, więc nie wiemy, czy nowe linkery miałyby działać jako PROTAC.</li></ul></div>')
+    return ('<h2 id="wnioski">1. Wnioski w skrócie</h2>'
+            '<p class="note">Najważniejsze odpowiedzi w kilku kartach. Za każdą stoją szczegóły w dodatkach na końcu raportu (odnośniki w kartach); część 2 tłumaczy od zera, jak działa model.</p>'
+            f'<div class="vgrid">{"".join(cards)}</div>{todo}{warn}')
