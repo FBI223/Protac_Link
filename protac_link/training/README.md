@@ -20,7 +20,9 @@ sensownych propozycji oraz **odległość rozkładów** długości i typu od lin
 `pot_sim_*`, `pot_sensitive`; tylko przykłady testu z pomiarem DC50, generacja zachłanna z `[POTENCY_UNK]`, z prawdziwym kubełkiem i z dwoma błędnymi; działa tylko gdy dane mają token potencji).
 Dwie oceny nowych linkerów (bo `exact_novel` jest miarą niemal nieosiągalną: jedna para warhead+E3 ma wiele poprawnych linkerów): **sekcja 1e** (`novelty_yield`, klucze `nov_<beam|t07|t10|t13>_*`):
 próbkowanie 50 propozycji (top-p) w temperaturach 0,7 / 1,0 / 1,3 wobec beam search na 300 zapytaniach, miary to ile RÓŻNYCH sensownych linkerów SPOZA TRAIN wychodzi na zapytanie, jaki to
-udział puli, Tanimoto do wzorca i pokrycie złotego linkera; ustawienia `NOVELTY_PROMPTS`, `NOVELTY_SAMPLES`, `NOVELTY_TEMPS` w `finetune.py` (0 zapytań = pomiń). **Sekcja 1f**
+udział puli, Tanimoto do wzorca i pokrycie złotego linkera; ustawienia `NOVELTY_PROMPTS`, `NOVELTY_SAMPLES`, `NOVELTY_TEMPS` w `finetune.py` (0 zapytań = pomiń). „Nowy” = spoza train to miara
+łagodna, więc `NOVELTY_STRICT` dodaje ostrzejsze poziomy z `analysis/novelty_reference.py` (klucze `_new`, `_far`, `_queries_far`, `_far_share`, `_in_pre`): **ściśle nowy** (nie ma w train, val, test ani
+w pretreningu) i **daleko** (ściśle nowy i Tanimoto do najbliższego linkera z train < 0,7); pierwsze użycie jednorazowo buduje listę linkerów z pretreningu. **Sekcja 1f**
 (`distance_control`, klucze `dist_*`; tylko gdy dane i model mają `[DIST_n]`): dla każdego zapytania 3 żądania odległości (prawdziwy przedział złotego linkera oraz ±4 Å) i kontrola z `[DIST_AUTO]`,
 próbkowanie `DIST_SAMPLES` linkerów, odległość wygenerowanych sensownych linkerów z konformerów samego linkera i sprawdzenie, czy mieści się w przedziale; trafienie z żądaniem vs bez,
 błąd w Å, liczba NOWYCH linkerów spełniających żądanie i nachylenie wewnątrz zapytania (1 = pełne sterowanie, 0 = ignorowanie tokenu). Konformery liczy `GEOM_PROCS` procesów

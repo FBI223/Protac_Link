@@ -411,8 +411,23 @@ def card(case, x, title, full, size, note=""):
     if x.get("pains_linker") is not None:
         badges.append(_b("bez PAINS w linkerze", not x["pains_linker"], "PAINS = wzorce związków dających fałszywe wyniki w testach; liczy się tylko, gdy dotyka linkera"))
     if x["valid"]:
-        badges.append(_b("nowy (spoza train)" if x["novel"] else "znany z train", "info",
-                         "czy ten linker występował w zbiorze treningowym"))
+        st = x.get("strict")                                     # poziomy nowości (tylko dla linkerów spoza train, gdy odniesienie było policzone)
+        if not x["novel"]:
+            badges.append(_b("znany z train", "info", "ten linker występował w zbiorze treningowym"))
+        elif st and st["in_test"]:
+            badges.append(_b("w teście: prawdziwy linker spoza train", "info", "nie ma go w train, ale jest w zbiorze testowym, więc to trafienie w prawdziwy linker, a nie nowość"))
+        elif st and st["in_val"]:
+            badges.append(_b("w zbiorze walidacyjnym", "info", "nie ma go w train, ale jest w zbiorze walidacyjnym"))
+        elif st and st["in_pre"]:
+            badges.append(_b("nowy względem train, znany z pretreningu", "info", "nie ma go w train fine-tuningu, ale model widział go w pretreningu (ChEMBL)"))
+        elif st and st["far"]:
+            badges.append(_b(f"ściśle nowy, daleko od train (Tanimoto {st['sim']:.2f})", "info",
+                             "nie ma go w train, val, test ani pretreningu, a najbliższy linker z train ma Tanimoto < 0,7"))
+        elif st:
+            badges.append(_b(f"ściśle nowy, ale podobny do train (Tanimoto {st['sim']:.2f})", "info",
+                             "nie ma go w żadnym zbiorze, ale jest wariantem znanego linkera (Tanimoto >= 0,7, np. inna długość łańcucha)"))
+        else:
+            badges.append(_b("nowy (spoza train)", "info", "ten linker nie występował w zbiorze treningowym (bez dalszej oceny nowości)"))
     if x["is_ref"]:
         badges.append(_b("= linker z bazy", "info", "model odtworzył dokładnie linker wzorcowy z bazy"))
     return (f'<div class="card {"ok" if x["all_ok"] else "bad"}"><h5>{title}</h5>{body}<div class="cap">{desc}{note}</div>'

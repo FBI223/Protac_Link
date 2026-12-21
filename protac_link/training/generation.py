@@ -136,6 +136,8 @@ def check_sample(inp, pred, train_linkers, linker_pains=False):
     props = linker_props(mol) if valid else None
     out = {"valid": valid, "canon": c, "len_ok": len_ok, "type_ok": type_ok, "span_ok": span_ok, "asm": asm,
            "all_ok": valid and asm and len_ok is not False and type_ok is not False and span_ok is not False,
+           # „nowy” w najłagodniejszym sensie: kanoniczny linker (bez stereochemii, `no_stereo`) nie występuje w zbiorze TRAIN fine-tuningu (train_linkers jest zbiorem
+           # kanonicznych SMILES-ów z `common.chem.canon`). Ostrzejsze poziomy (ściśle nowy, daleko) liczy analysis/novelty_reference.NoveltyReference tylko dla takich linkerów.
            "novel": valid and c not in train_linkers,
            "pains": is_pains(asm_mol) if asm else None,
            "sa": props["sa"] if props else None, "rot_ratio": props["rot_ratio"] if props else None,

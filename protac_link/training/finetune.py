@@ -39,6 +39,7 @@ from transformers import EarlyStoppingCallback, set_seed
 from protac_link.common.chem import canon
 from protac_link.common.config import abspath, finetune_paths, load_config
 from protac_link.analysis.honest_eval import leakage_lines
+from protac_link.analysis.novelty_reference import FAR_SIM, NoveltyReference
 from protac_link.training.generation import evaluate_generation, random_subset
 from protac_link.training.honest_generation import HonestContext, evaluate_honest
 from protac_link.training.models import MODEL_CLASSES
@@ -66,6 +67,8 @@ GEN_KW = dict(batch_size=128, max_new=64, temperature=1.0, top_p=0.95)   # max_n
 NOVELTY_PROMPTS = 300          # ile zapytań z testu (0 = pomiń tę ocenę)
 NOVELTY_SAMPLES = 50           # propozycji na zapytanie w próbkowaniu
 NOVELTY_TEMPS = (0.7, 1.0, 1.3)
+NOVELTY_STRICT = True          # ostrzejsze poziomy nowości (analysis/novelty_reference.py): ściśle nowy (nie ma w train/val/test/pretreningu) i daleko (Tanimoto do train < 0,7);
+                               # pierwsze użycie jednorazowo buduje listę linkerów z pretreningu (2-3 min); False = tylko łagodne „spoza train"
 # Spełnianie żądanej odległości [DIST_n] (honest_generation.distance_control; tylko gdy dane mają token odległości, use_dist_token)
 DIST_PROMPTS = 300             # ile zapytań z testu (0 = pomiń); każde daje 3 żądania + kontrolę bez żądania
 DIST_SAMPLES = 10              # propozycji na żądanie
@@ -237,6 +240,18 @@ def build_report():
                      "Wyższa temperatura daje więcej nowych linkerów kosztem sensowności; sensowność to tylko filtr na oczywiste śmieci, nie dowód działania biologicznego.", "",
                      md_table(["tryb", "sensowne %", "różne", "nowe", "zapytań z nowym %", "udział nowych %", "Tanimoto", "Tanimoto nowy", "złoty w puli %", "znany w puli %"],
                               nov_rows), ""]
+            if "test_nov_beam_far" in df.columns:
+                strict_rows = [[n, f("novel", p, 2), f("in_pre", p, 2), f("new", p, 2), f("queries_new", p), f("far", p, 2), f("queries_far", p), f("far_share", p)]
+                               for n, p in names]
+                text += ["#### Ostrzejsza miara nowości", "",
+                         "„Nowy” w tabeli wyżej znaczy tylko: nie ma go w train, a to miara łagodna: nowy bywa trywialnym wariantem znanego linkera (np. o kilka grup CH2 dłuższym), "
+                         "a część „nowych” model zna z pretreningu. Dlatego liczymy dwa dalsze poziomy (`analysis/novelty_reference.py`): **ściśle nowy** = nie ma go w train, val, test ani w pretreningu "
+                         f"(ChEMBL), **daleko** = ściśle nowy i Tanimoto (Morgan r=2) do najbliższego linkera z train < {FAR_SIM}. Odcisk Morgana nie odróżnia długości łańcuchów alkilowych, "
+                         "więc „daleko” jest miarą ostrożną (zaniża różnicę dla homologów). *nowe*: spoza train (jak wyżej); *znane z pretreningu*: ile z nich model zna z pretreningu; "
+                         "*ściśle nowe* i *daleko*: średnio różnych sensownych linkerów na zapytanie; *% zapytań*: z co najmniej jednym takim; *udział daleko*: % różnych sensownych linkerów, "
+                         "które są „daleko”.", "",
+                         md_table(["tryb", "nowe (spoza train)", "w tym znane z pretreningu", "ściśle nowe", "zapytań ze ściśle nowym %", "daleko", "zapytań z daleko %", "udział daleko %"],
+                                  strict_rows), ""]
         if "test_dist_hit_req" in df.columns:
             g = lambda k, d=1: (f"{best[f'test_dist_{k}']:.{d}f}" if f"test_dist_{k}" in best and pd.notna(best[f"test_dist_{k}"]) else "-")
             dist_rows = [["trafienie w żądany przedział (±0 Å) %", g("hit_req"), g("hit_auto")],
@@ -361,7 +376,10 @@ def main():
 
     honest = None
     if HONEST_EVAL:
-        honest = HonestContext(pd.read_csv(DATA.train), pd.read_csv(DATA.test), PRED_HINTS)
+        nov_ref = NoveltyReference.from_config(CFG) if (NOVELTY_STRICT and NOVELTY_PROMPTS) else None
+        honest = HonestContext(pd.read_csv(DATA.train), pd.read_csv(DATA.test), PRED_HINTS, nov_ref)
+        if nov_ref is not None:
+            print("Odniesienie nowości: " + ", ".join(f"{k}={v}" for k, v in nov_ref.describe().items()))
         print("\n".join(leakage_lines(honest.leakage, "test")))
         if PRED_HINTS:
             print("Klasyfikator podpowiedzi (test): " + ", ".join(f"{k}={v:.1f}" for k, v in honest.hint_accuracy.items()))

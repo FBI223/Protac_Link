@@ -54,6 +54,19 @@ i porównujemy ją z żądaniem z tokenów ("czy model spełnił żądanie [DIST
 TEST TEMPERATURY (sekcja "temperature_test" w results.json): dla scenariusza auto losujemy TEMP_SAMPLES linkerów w kilku temperaturach i liczymy, ile RÓŻNYCH
 sensownych i NOWYCH (spoza train) linkerów daje model, wobec beam search; to ten sam pomiar co sekcja 1e w raporcie finetune.py.
 
+JAK OKREŚLAMY, CZY LINKER JEST NOWY (pola `novel` i `strict` w results.json, sekcje w raporcie: 1.6, T1, T6, znaczki na kartach):
+  1. Normalizacja: każdy wygenerowany SMILES jest kanonizowany bez stereochemii (`common.chem.canon`), więc ta sama cząsteczka zapisana inaczej liczy się jako jedna. Linkery niepoprawne
+     (zły SMILES, nie dwie gwiazdki) w ogóle nie są oceniane pod kątem nowości.
+  2. „nowy” (pole `novel`, liczy `generation.check_sample`): kanoniczny linker NIE występuje w zbiorze TRAIN fine-tuningu. To miara łagodna.
+  3. Dla linkerów „nowych” `annotate_novelty` dopisuje `strict` (analysis/novelty_reference.py): `in_val`, `in_test`, `in_pre` (linker jest w val / test / pretreningu ChEMBL; pretraining
+     jest kanonizowany raz i trzymany w pliku podręcznym obok pliku pretreningu), `sim` = największe Tanimoto (odcisk Morgana r=2, 2048 bitów, kotwice '*' zostają) do któregokolwiek linkera
+     z train. „ściśle nowy” (`new`) = nie ma go w train, val, test ani w pretreningu; „daleko” (`far`) = ściśle nowy i `sim` < 0,7 (`FAR_SIM`). Obecność w teście oznacza TRAFIENIE w prawdziwy
+     linker, a nie nowość.
+  4. Zliczanie w raporcie: po RÓŻNYCH kanonicznych linkerach na zapytanie (powtórzenia w puli liczą się raz), średnio po zapytaniach; „zapytania z …” to odsetek zapytań z co najmniej jednym takim linkerem.
+  Ograniczenia: odcisk Morgana nie odróżnia długości łańcuchów alkilowych (homologi mają Tanimoto bliskie 1), więc „daleko” zaniża różnicę dla homologów; „nowy” znaczy nowy tylko względem
+  wymienionych zbiorów, a nie względem całej literatury. Ta sama miara jest w ocenie `training/finetune.py` (sekcja 1e), żeby liczby z raportu i z oceny dało się porównywać.
+  Wyłączenie ostrzejszych poziomów (zostaje samo „nowy”): `--no-strict-novelty`.
+
 FILTR I RANKING (pole "ranked" w results.json, sekcja "Ranking po filtrze" w raporcie): z puli CANDIDATES kandydatów na scenariusz
 (greedy + próbkowane) zostają linkery, które: (1) spełniają warunki z tokenów i dają się złożyć między warhead i E3 (all_ok),
 (2) nie mają wzorca PAINS dotykającego atomów linkera (PAINS w samym warheadzie/E3 nie jest winą linkera), (3) mają SA <= SA_MAX.
@@ -71,6 +84,7 @@ import pandas as pd
 import torch
 from transformers import set_seed
 
+from protac_link.analysis.novelty_reference import NoveltyReference
 from protac_link.common.chem import canon, mol_or_none
 from protac_link.common.config import abspath, finetune_paths, load_config
 from protac_link.common.protac_format import (ANG_TOKENS, DIST_TOKENS, E3_TOKENS, LINK_TOKENS, POTENCY_TOKENS, SHAPE_TOKENS, SPAN_MAX, TGT_TOKENS,
@@ -101,6 +115,8 @@ TEMP_TEST = True              # test temperatury (scenariusz auto)
 TEMPS = (0.7, 1.0, 1.3)
 TEMP_SAMPLES = 50             # próbek na zapytanie w teście temperatury
 BEAMS = 10                    # propozycji beam search w teście temperatury (punkt odniesienia)
+STRICT_NOVELTY = True         # ostrzejsza ocena nowości (analysis/novelty_reference.py): „ściśle nowy” (nie ma w train/val/test/pretreningu) i „daleko” (Tanimoto do train < 0,7)
+NOV_REF = None                # NoveltyReference (ustawiane w main)
 
 GROUPS = {"typy": ["typ_PEG", "typ_ALKYL", "typ_CYCLIC", "typ_LINEAR"], "dlugosci": ["dlugosc-3", "dlugosc+3"],
           "rozpietosci": ["rozpietosc-2", "rozpietosc+2"],
@@ -536,6 +552,26 @@ def annotate_geometry(cases, procs):
     return cases
 
 
+def annotate_novelty(cases, ref):
+    """
+    Dla linkerów spoza train (pole novel) dopisuje `strict`: {sim (Tanimoto do najbliższego linkera z train), in_val, in_test, in_pre, new, far}
+    (patrz analysis/novelty_reference.py) w pulach kandydatów (pool_items) i w pokazanych linkerach (samples, ranked).
+    Kolejność oceny: najpierw `novel` (nie ma w train; liczy check_sample przy generowaniu), dopiero dla takich linkerów sprawdzamy val, test, pretraining i podobieństwo do train,
+    bo to droższe (odciski Morgana). Linkery znane z train nie dostają `strict` (są „znane z train”). Pełny opis: sekcja „JAK OKREŚLAMY, CZY LINKER JEST NOWY” na górze pliku.
+    """
+    for c in cases:
+        for s in c["scenarios"]:
+            for it in s.get("pool_items", []):
+                if it["valid"] and it["novel"] and it["canon"]:
+                    it["strict"] = ref.status(it["canon"])
+            for x in s["samples"] + s.get("ranked", []):
+                if x["valid"] and x["novel"]:
+                    cn = canon(x["linker"])
+                    if cn:
+                        x["strict"] = ref.status(cn)
+    return cases
+
+
 def temperature_test(model, tokenizer, cases, train_linkers, plaus, max_in):
     """
     Ile różnych SENSOWNYCH i NOWYCH linkerów daje model bez wskazówek (scenariusz auto) przy różnych temperaturach próbkowania, wobec beam search.
@@ -551,12 +587,15 @@ def temperature_test(model, tokenizer, cases, train_linkers, plaus, max_in):
     rows = []
     for label, preds in modes:
         for k, ci in enumerate(keep):
-            p = _pool_summary(inps[ci], preds[k], plaus, train_linkers)
+            p = _pool_summary(inps[ci], preds[k], plaus, train_linkers, NOV_REF)
             rows.append({"mode": label, "case": cases[ci]["id"], "n": p["n"], "plausible_pct": 100.0 * p["n_pl"] / max(p["n"], 1),
-                         "distinct": len(p["plausible"]), "novel": len(p["novel"])})
+                         "distinct": len(p["plausible"]), "novel": len(p["novel"]),
+                         "new": len(p.get("new", ())), "far": len(p.get("far", ())), "in_pre": len(p.get("in_pre", ()))})
     df = pd.DataFrame(rows)
     mean = df.groupby("mode", sort=False).agg(plausible_pct=("plausible_pct", "mean"), distinct=("distinct", "mean"), novel=("novel", "mean"),
-                                              queries_novel=("novel", lambda x: 100.0 * float((x > 0).mean()))).reset_index()
+                                              queries_novel=("novel", lambda x: 100.0 * float((x > 0).mean())),
+                                              new=("new", "mean"), far=("far", "mean"), in_pre=("in_pre", "mean"),
+                                              queries_far=("far", lambda x: 100.0 * float((x > 0).mean()))).reset_index()
     return {"scenario": "auto", "samples": TEMP_SAMPLES, "beams": BEAMS, "temps": list(TEMPS), "rows": rows, "mean": mean.to_dict("records")}
 
 
@@ -570,20 +609,23 @@ def flat_table(cases):
                     g = x.get("geom") or {}
                     recs.append({"case": c["id"], "target": c["target_name"], "tgt_class": c["tgt_class"], "e3_class": c["e3_class"],
                                  "scenario": s["name"], "tokens": s["tokens"], "sample": i,
-                                 **{kk: v for kk, v in x.items() if kk != "geom"},
+                                 **{kk: v for kk, v in x.items() if kk not in ("geom", "strict")},
+                                 "sim_train": (x.get("strict") or {}).get("sim"), "strict_new": (x.get("strict") or {}).get("new"),
+                                 "far_from_train": (x.get("strict") or {}).get("far"), "in_pretrain": (x.get("strict") or {}).get("in_pre"),
                                  "geom_dist_A": g.get("dist"), "geom_dist_bin": g.get("dist_bin"), "geom_ang": g.get("ang"), "geom_shape": g.get("shape"),
                                  "dist_ok": g.get("dist_ok"), "ang_ok": g.get("ang_ok"), "shape_ok": g.get("shape_ok"),
                                  "ref_linker": c["ref_linker"], "warhead": c["warhead"], "e3": c["e3"]})
     return pd.DataFrame(recs)
 
 
-def run_summary(cfg, model_dir, caps):
+def run_summary(cfg, model_dir, caps, ref=None):
     """Informacje o modelu i danych do mini-wykładu w raporcie (wersja danych, co model zna, wyniki oceny)."""
     d = cfg["data"]
     fp = finetune_paths(cfg)
     info = {"model": os.path.basename(model_dir.rstrip("/\\")), "results_dir": os.path.basename(os.path.dirname(model_dir.rstrip("/\\"))),
             "caps": caps, "patents": bool((d.get("patents") or {}).get("enabled", False)), "steering_only_fraction": d.get("steering_only_fraction", 0),
-            "token_dropout": d.get("token_dropout"), "token_dropout_all": d.get("token_dropout_all"), "eval": model_eval_summary(model_dir)}
+            "token_dropout": d.get("token_dropout"), "token_dropout_all": d.get("token_dropout_all"), "eval": model_eval_summary(model_dir),
+            "novelty_ref": ref.describe() if ref is not None else None}
     try:
         tr = pd.read_csv(fp.train, usecols=["target", "source"], low_memory=False)
         info["train_rows"] = int(len(tr))
@@ -598,7 +640,7 @@ def run_summary(cfg, model_dir, caps):
 
 # ----------------------------------------------------------------------
 def main():
-    global SAMPLES, TEMPERATURE, CANDIDATES, SA_MAX, RANK_TOP, GEOM_PROCS, TEMP_TEST, TEMP_SAMPLES, CAPS, GEOM_CACHE   # CLI nadpisuje stałe z sekcji USTAWIENIA
+    global SAMPLES, TEMPERATURE, CANDIDATES, SA_MAX, RANK_TOP, GEOM_PROCS, TEMP_TEST, TEMP_SAMPLES, CAPS, GEOM_CACHE, STRICT_NOVELTY, NOV_REF   # CLI nadpisuje stałe z sekcji USTAWIENIA
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--model", default=MODEL)
     ap.add_argument("--n-cases", type=int, default=N_CASES)
@@ -625,8 +667,10 @@ def main():
     ap.add_argument("--geom-procs", type=int, default=GEOM_PROCS, help="procesy liczące konformery wygenerowanych linkerów")
     ap.add_argument("--no-temp-test", action="store_true", help="pomiń test temperatury (scenariusz auto w kilku temperaturach)")
     ap.add_argument("--temp-samples", type=int, default=TEMP_SAMPLES)
+    ap.add_argument("--no-strict-novelty", action="store_true", help="pomiń ostrzejszą ocenę nowości (train/val/test/pretraining, Tanimoto do train)")
     ap.add_argument("--no-render", action="store_true", help="tylko results.json/csv, bez HTML i PNG")
     args = ap.parse_args()
+    STRICT_NOVELTY = not args.no_strict_novelty
     SAMPLES, TEMPERATURE, CANDIDATES, SA_MAX, RANK_TOP = args.samples, args.temperature, args.candidates, args.sa_max, args.rank_top
     GEOM_PROCS, TEMP_TEST, TEMP_SAMPLES = args.geom_procs, not args.no_temp_test, args.temp_samples
     set_seed(args.seed)
@@ -648,10 +692,16 @@ def main():
         cases = cases_from_test(args.n_cases, args.seed, args.target_class)
     train_df = pd.read_csv(finetune_paths(cfg).train, usecols=["target"])
     train_linkers = {canon(t) for t in train_df["target"]} - {None}   # do oceny „nowy linker”
+    if STRICT_NOVELTY:
+        print("Odniesienie nowości (train, val, test, pretraining; przy pierwszym użyciu jednorazowo buduje listę linkerów z pretreningu, kilka minut)...")
+        NOV_REF = NoveltyReference.from_config(cfg)
+        print("  " + ", ".join(f"{k}={v}" for k, v in NOV_REF.describe().items()))
 
     cases, skipped = run_inference(model, tokenizer, cases, args.scenarios, train_linkers, max_in)
     print("Liczę geometrię wygenerowanych linkerów (konformery)...")
     cases = annotate_geometry(cases, GEOM_PROCS)
+    if NOV_REF is not None:
+        cases = annotate_novelty(cases, NOV_REF)
     temp = None
     if TEMP_TEST:
         print("Test temperatury (scenariusz auto)...")
@@ -662,7 +712,7 @@ def main():
     meta = {"model": os.path.basename(model_dir), "model_type": mtype, "split": finetune_paths(cfg).split,
             "date": stamp, "seed": args.seed, "samples": SAMPLES, "candidates": CANDIDATES, "sa_max": SA_MAX,
             "temperature": TEMPERATURE, "top_p": TOP_P, "scenarios": args.scenarios, "skipped_scenarios": skipped,
-            "info": run_summary(cfg, model_dir, CAPS)}
+            "info": run_summary(cfg, model_dir, CAPS, NOV_REF)}
     with open(os.path.join(out, "results.json"), "w", encoding="utf-8") as f:
         json.dump({"meta": meta, "cases": cases, "temperature_test": temp}, f, ensure_ascii=False, indent=1)
     flat_table(cases).to_csv(os.path.join(out, "results.csv"), index=False)

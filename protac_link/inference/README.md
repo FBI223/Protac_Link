@@ -63,6 +63,22 @@ czytany (`lookup_geometry`), brakujące linkery liczone są w pamięci. Wynik: z
 odsetek puli w żądanej klasie **z żądaniem i bez** (linia bazowa = pula scenariusza `auto` dla tego samego przypadku). Sam odsetek trafień nic nie mówi, bo część linkerów trafi
 w przedział przypadkiem; liczy się różnica względem linii bazowej.
 
+## Poziomy nowości
+
+Samo „linkera nie ma w train” to miara łagodna: „nowy” linker bywa drobnym wariantem znanego (np. o kilka grup CH2 dłuższym) albo jest znany z pretreningu. `analysis/novelty_reference.py`
+(`NoveltyReference`) dodaje dwa ostrzejsze poziomy, liczone dla linkerów spoza train (w `results.json` pole `strict` przy linkerach i w `pool_items`):
+
+| poziom | definicja |
+|---|---|
+| nowy | nie ma go w train fine-tuningu |
+| ściśle nowy | nie ma go też w val, test ani w pretreningu (ChEMBL); obecność w test to trafienie w prawdziwy linker, nie nowość |
+| daleko | ściśle nowy i Tanimoto (Morgan r=2) do najbliższego linkera z train < 0,7 (`FAR_SIM`) |
+
+Lista linkerów z pretreningu (ok. 1 mln, po kanonizacji) jest budowana raz (kilka minut) i zapisywana obok pliku pretreningu jako `<pretrain_data>_linkers_canon.txt`; bez pliku pretreningu
+odniesienie działa bez tego poziomu. Odcisk Morgana nie odróżnia długości łańcuchów alkilowych (homologi mają Tanimoto bliskie 1), więc „daleko” jest miarą ostrożną i zaniża różnicę
+dla homologów. Wyłączenie: `--no-strict-novelty`. Tę samą miarę liczy ocena w `training/finetune.py` (ustawienie `NOVELTY_STRICT`, klucze `test_nov_<tryb>_new / _far / _queries_far / _far_share / _in_pre`,
+sekcja 1e raportu).
+
 ## Test temperatury
 
 `temperature_test` w `results.json`: dla scenariusza `auto` losujemy `--temp-samples` (50) linkerów w temperaturach z `TEMPS` (0,7; 1,0; 1,3) oraz 10 propozycji beam search i liczymy odsetek

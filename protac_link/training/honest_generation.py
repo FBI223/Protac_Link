@@ -213,8 +213,9 @@ def candidate_metrics(plaus, rows, keep, greedy_checks, beams, train_linkers, ks
 class HonestContext:
     """Rzeczy liczone raz na cały przebieg finetune.py: baseline'y, klasyfikator podpowiedzi, wiarygodność i przeciek test -> train."""
 
-    def __init__(self, train_df, test_df, pred_hints=True):
+    def __init__(self, train_df, test_df, pred_hints=True, novelty_ref=None):
         self.train_df, self.test_df, self.pred_hints = train_df, test_df, pred_hints
+        self.novelty_ref = novelty_ref          # analysis.novelty_reference.NoveltyReference albo None (wtedy tylko łagodna miara „spoza train")
         self.neighbours = NeighbourBaseline(train_df["input"], train_df["target"])
         self.hint_predictor = HintPredictor(train_df) if pred_hints else None
         self.hint_accuracy = self.hint_predictor.accuracy(test_df) if pred_hints else {}
@@ -299,10 +300,12 @@ def _tkey(t):
     return f"t{int(round(t * 10)):02d}"         # 0.7 -> t07, 1.0 -> t10, 1.3 -> t13
 
 
-def _pool_summary(inp, preds, plaus, train_linkers):
+def _pool_summary(inp, preds, plaus, train_linkers, ref=None):
     """
     Pula propozycji dla jednego zapytania: n (ile propozycji), n_pl (ile sensownych), valid (zbiór poprawnych kanonicznych linkerów),
     plausible (RÓŻNE sensowne), novel (RÓŻNE sensowne spoza train). Każdą różną propozycję oceniamy raz (próbki się powtarzają).
+    ref (analysis.novelty_reference.NoveltyReference) dodaje ostrzejsze poziomy nowości wśród `novel`: new (też nie ma ich w val, test ani w pretreningu),
+    far (new i Tanimoto do najbliższego linkera z train < 0,7), in_pre (nowe względem train, ale znane z pretreningu).
     """
     cnt = Counter(preds)
     valid, plausible, n_pl = set(), set(), 0
@@ -313,7 +316,12 @@ def _pool_summary(inp, preds, plaus, train_linkers):
         if plaus.ok(c):
             plausible.add(c["canon"])
             n_pl += k
-    return {"n": len(preds), "n_pl": n_pl, "valid": valid, "plausible": plausible, "novel": {c for c in plausible if c not in train_linkers}}
+    out = {"n": len(preds), "n_pl": n_pl, "valid": valid, "plausible": plausible, "novel": {c for c in plausible if c not in train_linkers}}
+    if ref is not None:
+        out["new"] = {c for c in out["novel"] if ref.is_new(c)}
+        out["far"] = {c for c in out["new"] if ref.is_far(c)}
+        out["in_pre"] = {c for c in out["novel"] if ref.in_pre(c)}
+    return out
 
 
 def _summarize_pools(prefix, pools, gold, known, out):
@@ -324,6 +332,13 @@ def _summarize_pools(prefix, pools, gold, known, out):
     out[f"{prefix}_queries_novel"] = 100.0 * float(np.mean([bool(p["novel"]) for p in pools]))
     tot = sum(len(p["plausible"]) for p in pools)
     out[f"{prefix}_novel_share"] = 100.0 * sum(len(p["novel"]) for p in pools) / tot if tot else float("nan")
+    if pools and "far" in pools[0]:                      # ostrzejsze poziomy nowości (są tylko z odniesieniem NoveltyReference)
+        out[f"{prefix}_new"] = float(np.mean([len(p["new"]) for p in pools]))
+        out[f"{prefix}_queries_new"] = 100.0 * float(np.mean([bool(p["new"]) for p in pools]))
+        out[f"{prefix}_far"] = float(np.mean([len(p["far"]) for p in pools]))
+        out[f"{prefix}_queries_far"] = 100.0 * float(np.mean([bool(p["far"]) for p in pools]))
+        out[f"{prefix}_far_share"] = 100.0 * sum(len(p["far"]) for p in pools) / tot if tot else float("nan")
+        out[f"{prefix}_in_pre"] = float(np.mean([len(p["in_pre"]) for p in pools]))
     ok = [(p, g) for p, g in zip(pools, gold) if g is not None]
     out[f"{prefix}_best_sim"] = 100.0 * float(np.mean([best_similarity(list(p["plausible"]), g) for p, g in ok])) if ok else float("nan")
     nv = [best_similarity(list(p["novel"]), g) for p, g in ok if p["novel"]]
@@ -333,7 +348,7 @@ def _summarize_pools(prefix, pools, gold, known, out):
 
 
 def novelty_yield(model, tokenizer, rows, add_eos, max_in, train_linkers, plaus, n_prompts=300, n_samples=50, temps=NOV_TEMPS,
-                  beams=10, seed=0, **gen_kw):
+                  beams=10, seed=0, ref=None, **gen_kw):
     """
     Ile NOWYCH (spoza train) i SENSOWNYCH linkerów da się dostać bez podpowiedzi (tryb AUTO): próbkowanie n_samples propozycji (top-p) w kilku
     temperaturach oraz beam search (punkt odniesienia) na tych samych zapytaniach. exact na nowych linkerach jest tu miarą niemal nieosiągalną
@@ -348,6 +363,11 @@ def novelty_yield(model, tokenizer, rows, add_eos, max_in, train_linkers, plaus,
       nov_<p>_best_sim             Tanimoto x 100 najlepszego sensownego linkera do złotego (średnia po zapytaniach)
       nov_<p>_best_novel_sim       to samo tylko wśród NOWYCH sensownych (zapytania z co najmniej jednym)
       nov_<p>_gold_hit / _any_hit  % zapytań, w których pula zawiera złoty linker / KTÓRYKOLWIEK znany linker dla tej pary (pokrycie)
+    Z odniesieniem `ref` (analysis.novelty_reference.NoveltyReference) dochodzą ostrzejsze poziomy nowości (patrz moduł; „nowy" = spoza train jest łagodny):
+      nov_<p>_new / _queries_new   średnio ile RÓŻNYCH sensownych linkerów na zapytanie nie ma w train, val, test ani w pretreningu / % zapytań z takim
+      nov_<p>_far / _queries_far   z nich ile ma Tanimoto < 0,7 do najbliższego linkera z train (nie jest drobnym wariantem znanego) / % zapytań z takim
+      nov_<p>_far_share            % różnych sensownych linkerów, które są „daleko"
+      nov_<p>_in_pre               średnio ile „nowych" (spoza train) linkerów na zapytanie model zna z pretreningu
     """
     sel = random_subset(len(rows), n_prompts, seed)
     sub = [rows[i] for i in sel]
@@ -361,11 +381,11 @@ def novelty_yield(model, tokenizer, rows, add_eos, max_in, train_linkers, plaus,
     known = [pair_refs.get(pair_key(i), set()) for i, _ in kept]
     out = {"nov_n": float(len(kept))}
     beam_preds = generate(model, tokenizer, prompts, num_beams=beams, num_return=beams, **gen_kw)
-    _summarize_pools("nov_beam", [_pool_summary(i, p, plaus, train_linkers) for i, p in zip(nin, beam_preds)], gold, known, out)
+    _summarize_pools("nov_beam", [_pool_summary(i, p, plaus, train_linkers, ref) for i, p in zip(nin, beam_preds)], gold, known, out)
     for t in temps:
         kw = {**gen_kw, "temperature": float(t), "batch_size": min(int(gen_kw.get("batch_size", 128)), 32)}
         preds = generate(model, tokenizer, prompts, sample=True, num_return=n_samples, **kw)
-        _summarize_pools(f"nov_{_tkey(t)}", [_pool_summary(i, p, plaus, train_linkers) for i, p in zip(nin, preds)], gold, known, out)
+        _summarize_pools(f"nov_{_tkey(t)}", [_pool_summary(i, p, plaus, train_linkers, ref) for i, p in zip(nin, preds)], gold, known, out)
     return out
 
 
@@ -511,7 +531,7 @@ def evaluate_honest(model, tokenizer, rows, add_eos, max_in, train_linkers, ctx,
     run_mode([(neutralize(i), t) for i, t in rows], "auto")
     out.update(potency_steering(model, tokenizer, rows, add_eos, max_in, **gen_kw))
     if novelty:
-        out.update(novelty_yield(model, tokenizer, rows, add_eos, max_in, train_linkers, ctx.plausibility, **novelty, **gen_kw))
+        out.update(novelty_yield(model, tokenizer, rows, add_eos, max_in, train_linkers, ctx.plausibility, ref=ctx.novelty_ref, **novelty, **gen_kw))
     if distance:
         out.update(distance_control(model, tokenizer, rows, add_eos, max_in, train_linkers, ctx.plausibility, **distance, **gen_kw))
     if ctx.pred_hints:

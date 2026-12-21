@@ -114,7 +114,18 @@ def pool_stats(cases, name):
     valid = [it for it in items if it["valid"]]
     per_query_unique = [len({it["canon"] for it in s.get("pool_items", []) if it["valid"] and it["canon"]}) for _, s in pairs]
     per_query_novel = [len({it["canon"] for it in s.get("pool_items", []) if it["valid"] and it["novel"] and it["canon"]}) for _, s in pairs]
+    # ostrzejsze poziomy nowości (pole strict dopisuje infer.annotate_novelty; brak = nie liczono)
+    strict_q = [{it["canon"]: it["strict"] for it in s.get("pool_items", []) if it.get("strict")} for _, s in pairs]
+    has_strict = any(strict_q)
+    cnt = lambda q, key: sum(1 for st in q.values() if st[key])
+    per_new = [cnt(q, "new") for q in strict_q]
+    per_far = [cnt(q, "far") for q in strict_q]
+    per_pre = [cnt(q, "in_pre") for q in strict_q]
+    sims = [st["sim"] for q in strict_q for st in q.values() if st["sim"] is not None]
     return {"cases": len(pairs), "pool": n_pool, "valid_pct": 100.0 * len(valid) / max(len(items), 1),
+            "has_strict": has_strict, "unique_new": _mean(per_new), "unique_far": _mean(per_far), "unique_pre": _mean(per_pre),
+            "queries_far": 100.0 * _mean([x > 0 for x in per_far]), "sim_median": float(np.median(sims)) if sims else float("nan"),
+            "far_share_of_novel": 100.0 * sum(per_far) / max(sum(per_novel_i for per_novel_i in per_query_novel), 1),
             "all_ok_pct": 100.0 * sum(s["pool"]["all_ok"] for _, s in pairs) / max(n_pool, 1),
             "novel_share": 100.0 * sum(it["novel"] for it in valid) / max(len(valid), 1),
             "unique": _mean(per_query_unique), "unique_novel": _mean(per_query_novel),
@@ -215,7 +226,9 @@ def temperature_figure(temp, path):
     specs = [("plausible_pct", "Sensowne propozycje (%)", "udział linkerów, które przechodzą filtr sensowności", BLUE, 100),
              ("distinct", "Różne sensowne linkery na zapytanie", "ile różnych cząsteczek model proponuje", ORANGE, None),
              ("novel", "Nowe sensowne linkery na zapytanie", "sensowne i nieobecne w zbiorze treningowym", TEAL, None)]
-    fig, axes = plt.subplots(1, 3, figsize=(17, 0.7 * len(m) + 2.6))
+    if "far" in m[0]:
+        specs.append(("far", "Daleko od train na zapytanie", "ściśle nowe, Tanimoto do train < 0,7", "#7a3fb5", None))
+    fig, axes = plt.subplots(1, len(specs), figsize=(5.7 * len(specs), 0.7 * len(m) + 2.6))
     y = np.arange(len(m))[::-1]
     for ax, (key, title, sub, color, xmax) in zip(axes, specs):
         vals = [r[key] for r in m]
@@ -224,7 +237,7 @@ def temperature_figure(temp, path):
         ax.barh(y, vals, height=0.6, color=color, zorder=2)
         top = xmax or max(vals + [1]) * 1.25
         for yi, v in zip(y, vals):
-            ax.text(v + top * 0.015, yi, f"{v:.0f}%" if xmax else f"{v:.1f}", va="center", fontsize=11, color=INK)
+            ax.text(v + top * 0.015, yi, f"{v:.0f}%" if xmax else (f"{v:.1f}" if max(vals) >= 5 else f"{v:.2f}"), va="center", fontsize=11, color=INK)
         ax.set_xlim(0, top)
         ax.set_yticks(y)
         ax.set_yticklabels(labels if ax is axes[0] else [""] * len(m), fontsize=11)
@@ -371,8 +384,24 @@ def lecture_html(data, cases, token_chips, anatomy_svg, role_legend):
                  '<div class="def"><h4>Pula i filtr</h4><p>Dla każdego scenariusza zbieramy pulę kandydatów (greedy + próbki) i zostawiamy tych, którzy: '
                  '(1) są poprawną cząsteczką, która pasuje między warhead i E3 oraz spełnia podane tokeny, (2) nie mają wzorca PAINS dotykającego linkera, '
                  f'(3) mają SA ≤ {num(meta.get("sa_max"), 1)} (łatwość syntezy). Ranking: najpierw częstość w puli, potem niższe SA.</p></div></div>'
-                 '<p class="note"><b>„Nowy” linker</b> to taki, którego nie było w zbiorze treningowym. <b>„Sensowny”</b> to tylko filtr na oczywiste śmieci '
-                 '(poprawny SMILES, długość i SA w zakresie linkerów z train), a <b>nie dowód, że linker zadziała biologicznie</b>.</p>')
+                 '<p class="note"><b>„Sensowny”</b> to tylko filtr na oczywiste śmieci (poprawny SMILES, długość i SA w zakresie linkerów z train), '
+                 'a <b>nie dowód, że linker zadziała biologicznie</b>.</p>'
+                 '<h4 id="w-nowosc">Jak określamy, czy linker jest nowy (trzy poziomy)</h4><p>Samo „nie ma go w train” to miara łagodna: nowy linker bywa drobnym wariantem znanego '
+                 '(np. o kilka grup CH₂ dłuższym), a część „nowych” model zna z pretreningu. Dlatego raport rozróżnia trzy poziomy:</p>'
+                 '<ul class="how"><li><b>nowy</b>: nie ma go w zbiorze treningowym fine-tuningu,</li>'
+                 '<li><b>ściśle nowy</b>: nie ma go też w zbiorze walidacyjnym, testowym ani w pretreningu (ChEMBL); obecność w teście to <i>trafienie</i> w prawdziwy linker, a nie nowość,</li>'
+                 '<li><b>daleko</b>: ściśle nowy i Tanimoto (odcisk Morgana) do najbliższego linkera z train &lt; 0,7, czyli nie jest drobnym wariantem znanego. '
+                 'Odcisk Morgana nie odróżnia długości łańcuchów alkilowych (homologi mają Tanimoto bliskie 1), więc ta miara jest ostrożna.</li></ul>'
+                 '<p><b>Jak to liczymy, krok po kroku:</b></p><ol class="how">'
+                 '<li><b>Normalizacja.</b> Każdy wygenerowany SMILES kanonizujemy bez stereochemii, więc ta sama cząsteczka zapisana inaczej liczy się raz. Niepoprawne linkery '
+                 '(zły SMILES, nie dwie gwiazdki) nie są oceniane.</li>'
+                 '<li><b>„Nowy”</b>: kanoniczny linker nie występuje w zbiorze treningowym fine-tuningu (sprawdzenie tanie, robimy je dla każdego kandydata).</li>'
+                 '<li><b>Dalsze sprawdzenia tylko dla „nowych”</b>: czy linker jest w val, w teście albo w pretreningu (lista linkerów z ChEMBL, kanonizowana raz i trzymana w pliku podręcznym), '
+                 'oraz jakie jest największe Tanimoto do któregokolwiek linkera z train (odcisk Morgana, promień 2, 2048 bitów, kotwice * zostają).</li>'
+                 '<li><b>Zliczanie.</b> Po <i>różnych</i> kanonicznych linkerach na zapytanie (powtórzenia w puli liczą się raz), potem średnio po zapytaniach; „zapytania z …” to odsetek '
+                 'zapytań z co najmniej jednym takim linkerem.</li></ol>'
+                 '<p class="note">„Nowy” znaczy nowy tylko względem wymienionych zbiorów, a nie względem całej literatury ani wszystkich znanych PROTAC-ów. Tę samą miarę liczy ocena '
+                 'na całym zbiorze testowym (<code>finetune.py</code>, część 1.7), więc liczby z raportu i z oceny są porównywalne.</p>')
 
     # 1.7 wyniki modelu
     cards = "".join([
@@ -382,8 +411,11 @@ def lecture_html(data, cases, token_chips, anatomy_svg, role_legend):
         eval_card(ev, "test_auto_sim", "AUTO: podobieństwo Tanimoto", "średnie do prawdziwego linkera (0-100)"),
         eval_card(ev, "test_exact", "ORACLE: dokładne trafienie", "górna granica, nie wynik generatora"),
         eval_card(ev, "test_all_ok", "ORACLE: tokeny spełnione", "% wyników zgodnych z podanymi tokenami")])
+    strict_ev = ev.get("test_nov_beam_far") is not None
     nov = "".join(f"<tr><td>{lab}</td><td>{num(ev.get(f'test_nov_{k}_plausible'), 0)}%</td><td>{num(ev.get(f'test_nov_{k}_distinct'), 1)}</td>"
-                  f"<td>{num(ev.get(f'test_nov_{k}_novel'), 2)}</td><td>{num(ev.get(f'test_nov_{k}_queries_novel'), 0)}%</td></tr>"
+                  f"<td>{num(ev.get(f'test_nov_{k}_novel'), 2)}</td><td>{num(ev.get(f'test_nov_{k}_queries_novel'), 0)}%</td>" +
+                  (f"<td>{num(ev.get(f'test_nov_{k}_new'), 2)}</td><td>{num(ev.get(f'test_nov_{k}_far'), 2)}</td><td>{num(ev.get(f'test_nov_{k}_queries_far'), 0)}%</td>" if strict_ev else "") +
+                  "</tr>"
                   for k, lab in (("beam", "beam search (10)"), ("t07", "próbkowanie T=0,7"), ("t10", "próbkowanie T=1,0"), ("t13", "próbkowanie T=1,3"))
                   if ev.get(f"test_nov_{k}_novel") is not None)
     parts.append('<h3 id="w-wyniki">1.7 Jak dobry jest ten model: wyniki na całym zbiorze testowym</h3>'
@@ -391,7 +423,9 @@ def lecture_html(data, cases, token_chips, anatomy_svg, role_legend):
                  'To jedyne liczby, na których wolno opierać twierdzenia o modelu.</p>' +
                  (f'<div class="stats">{cards}</div>' if cards else '<p class="note">Brak pliku z wynikami oceny dla tego modelu.</p>') +
                  ('<h4>Nowe linkery z próbkowania (średnio na zapytanie)</h4><table><tr><th>Sposób generowania</th><th>Sensowne</th><th>Różne sensowne</th>'
-                  f'<th>Nowe sensowne</th><th>Zapytania z nowym</th></tr>{nov}</table>' if nov else "") +
+                  '<th>Nowe (spoza train)</th><th>Zapytania z nowym</th>' + ('<th>Ściśle nowe</th><th>Daleko od train</th><th>Zapytania z „daleko”</th>' if strict_ev else "") +
+                  f'</tr>{nov}</table>' + ('<p class="note">Kolumny „ściśle nowe” i „daleko” to ostrzejsza miara nowości (patrz 1.6): bez linkerów z val, test i pretreningu, a „daleko” dodatkowo '
+                                           'wymaga Tanimoto &lt; 0,7 do najbliższego linkera z train.</p>' if strict_ev else "") if nov else "") +
                  '<p><b>Uczciwie o ograniczeniu:</b> dokładne trafienie w nowy, nieznany linker w trybie AUTO wynosi 0%, a podobieństwo najlepszej propozycji do zbioru treningowego jest '
                  f'bardzo wysokie ({pct(ev.get("test_auto_train_sim"), 0)}). Model więc w dużej mierze <b>wybiera linkery znane z danych</b>, a nowe pojawiają się głównie przy próbkowaniu. '
                  'Mimo to wyraźnie bije prosty punkt odniesienia (najbliższy linker z train), więc uczy się czegoś ponad zapamiętywanie par.</p>')
@@ -444,10 +478,19 @@ def tests_html(data, cases, df, token_chips):
                    ["różne linkery w puli (na zapytanie)", num(a["unique"]), "ile różnych cząsteczek proponuje model"],
                    ["w tym nowych (spoza train, na zapytanie)", num(a["unique_novel"], 1), "poprawne SMILES nieobecne w zbiorze treningowym"],
                    ["zapytania z co najmniej jednym nowym", pct(a["queries_novel"]), "dla ilu par model zaproponował coś nowego"],
-                   ["udział nowych wśród poprawnych", pct(a["novel_share"]), "reszta to linkery znane z train"]], left=3),
-            f"<p>Bez wskazówek model proponuje średnio {num(a['unique'])} różnych linkerów na parę, z czego {num(a['unique_novel'], 1)} nowych "
+                   ["udział nowych wśród poprawnych", pct(a["novel_share"]), "reszta to linkery znane z train"]] +
+                  ([["mediana Tanimoto nowych do najbliższego linkera z train", num(a["sim_median"], 2), "1,00 = identyczne odciski; blisko 1 oznacza drobny wariant znanego"],
+                    ["w tym znanych z pretreningu (na zapytanie)", num(a["unique_pre"], 1), "nowe względem train, ale model widział je w pretreningu (ChEMBL)"],
+                    ["ściśle nowych (na zapytanie)", num(a["unique_new"], 1), "nie ma ich w train, val, test ani w pretreningu"],
+                    ["w tym daleko od train, Tanimoto &lt; 0,7 (na zapytanie)", num(a["unique_far"], 1), "nie są drobnym wariantem znanego linkera"],
+                    ["zapytania z co najmniej jednym „daleko”", pct(a["queries_far"]), "dla ilu par model zaproponował coś naprawdę odmiennego"]] if a["has_strict"] else []),
+                  left=3),
+            f"<p>Bez wskazówek model proponuje średnio {num(a['unique'])} różnych linkerów na parę, z czego {num(a['unique_novel'], 1)} nowych względem train "
             f"({pct(a['novel_share'])} poprawnych propozycji w puli). Wynik zachłanny odtwarza prawdziwy linker w {pct(a['greedy_ref'])} przypadków, więc "
-            "nowe linkery pochodzą z <b>próbkowania</b>, a nie z najbardziej prawdopodobnej odpowiedzi. To tryb <b>AUTO</b>: model odpowiada na pytanie „jaki linker pasuje do tej pary”. "
+            "nowe linkery pochodzą z <b>próbkowania</b>, a nie z najbardziej prawdopodobnej odpowiedzi. To tryb <b>AUTO</b>: model odpowiada na pytanie „jaki linker pasuje do tej pary”. " +
+            (f"<b>Uwaga na słowo „nowy”:</b> spośród {num(a['unique_novel'], 1)} nowych względem train tylko {num(a['unique_new'], 1)} jest ściśle nowych (reszta jest w val, w teście albo "
+             f"w pretreningu), a <b>{num(a['unique_far'], 1)} jest „daleko” od train</b> (mediana Tanimoto nowych do train: {num(a['sim_median'], 2)}). Większość nowych linkerów to więc "
+             "warianty znanych (np. inna długość łańcucha albo izomer), a nie zupełnie inne konstrukcje. " if a["has_strict"] else "") +
             "<b>Nowy nie znaczy dobry</b>: filtr sprawdza tylko, czy cząsteczka jest sensowna chemicznie.</p>"))
 
     # T2
@@ -556,7 +599,11 @@ def tests_html(data, cases, df, token_chips):
     temp = data.get("temperature_test")
     if temp and temp.get("mean"):
         m = temp["mean"]
-        rows = [[esc(r["mode"]), pct(r["plausible_pct"]), num(r["distinct"], 1), num(r["novel"], 2), pct(r["queries_novel"])] for r in m]
+        strict = "far" in m[0]
+        rows = [[esc(r["mode"]), pct(r["plausible_pct"]), num(r["distinct"], 1), num(r["novel"], 2), pct(r["queries_novel"])] +
+                ([num(r["in_pre"], 2), num(r["new"], 2), num(r["far"], 2), pct(r["queries_far"])] if strict else []) for r in m]
+        head6 = (["Sposób generowania", "Sensowne", "Różne sensowne na zapytanie", "Nowe (spoza train) na zapytanie", "Zapytania z nowym"] +
+                 (["w tym znane z pretreningu", "Ściśle nowe", "Daleko od train (Tanimoto &lt; 0,7)", "Zapytania z „daleko”"] if strict else []))
         best = max(m, key=lambda r: r["novel"])
         beam = next((r for r in m if r["mode"].startswith("beam")), None)
         out.append(test_block(
@@ -565,10 +612,12 @@ def tests_html(data, cases, df, token_chips):
             f"Scenariusz <code>auto</code>: dla każdej pary generujemy {temp['beams']} propozycji beam search oraz {temp['samples']} próbek w kilku temperaturach. "
             "Z każdej puli liczymy: odsetek sensownych, liczbę <b>różnych</b> sensownych i liczbę <b>nowych</b> (spoza train) na zapytanie.",
             "Beam search: poprawny i powtarzalny, ale prawie bez nowych. Wyższa temperatura: więcej nowych i różnych, kosztem odsetka sensownych.",
-            f'<img class="sum" src="__TEMP_PNG__" alt="Test temperatury">' + table(["Sposób generowania", "Sensowne", "Różne sensowne na zapytanie", "Nowe sensowne na zapytanie",
-                                                                                     "Zapytania z nowym"], rows, left=1),
-            f"<p>Najwięcej nowych sensownych linkerów daje <b>{esc(best['mode'])}</b> ({num(best['novel'], 1)} na zapytanie)"
+            f'<img class="sum" src="__TEMP_PNG__" alt="Test temperatury">' + table(head6, rows, left=1) +
+            ('<p class="note">„Nowe” = nie ma w train. „Ściśle nowe” = nie ma też w val, teście ani w pretreningu. „Daleko” = ściśle nowe i Tanimoto do najbliższego linkera z train &lt; 0,7. '
+             'Odcisk Morgana nie odróżnia długości łańcuchów alkilowych, więc „daleko” jest miarą ostrożną.</p>' if strict else ""),
+            f"<p>Najwięcej nowych (spoza train) sensownych linkerów daje <b>{esc(best['mode'])}</b> ({num(best['novel'], 1)} na zapytanie)"
             + (f", wobec {num(beam['novel'], 1)} dla beam search" if beam else "") +
+            (f". Po zaostrzeniu miary zostaje z nich średnio {num(best['new'], 1)} ściśle nowych, a tylko {num(best['far'], 1)} „daleko” od train: większość nowości to warianty znanych linkerów" if strict else "") +
             ". Wyższa temperatura zwiększa nowość, ale spada odsetek sensownych propozycji. To główne narzędzie, żeby model <b>nie tylko odtwarzał bibliotekę</b>. "
             "Pamiętaj, że „sensowny” to tylko filtr chemiczny, a nie przewidywana skuteczność.</p>"))
     return "\n".join(out)
@@ -583,6 +632,9 @@ def limits_html(data):
             'Pomiar na całym zbiorze testowym jest w części 1.7, a porównanie wariantów modelu (ablacja) w katalogu <code>ablation_runs_*</code>.</li>'
             '<li><b>Nowość to nie jakość.</b> „Nowy sensowny linker” przeszedł filtr chemiczny (poprawny SMILES, długość i SA w zakresie, bez PAINS w linkerze). '
             'Nic nie wskazuje, że będzie skuteczny jako PROTAC: do tego potrzebna jest ocena dokowaniem, modelowaniem kompleksu trójskładnikowego albo eksperyment.</li>'
+            '<li><b>„Nowy” jest łagodne.</b> Samo „nie ma w train” obejmuje drobne warianty znanych linkerów (inna długość łańcucha, izomer) i linkery znane z pretreningu. '
+            'Ostrzejsze poziomy to „ściśle nowy” (nie ma w train, val, test ani pretreningu) i „daleko” (dodatkowo Tanimoto do train &lt; 0,7); odcisk Morgana nie odróżnia długości '
+            'łańcuchów alkilowych, więc „daleko” zaniża różnicę dla homologów.</li>'
             f'<li><b>Model kopiuje bibliotekę.</b> Dokładne trafienie w nowy linker w trybie AUTO wynosi {pct(ev.get("test_auto_exact_novel"), 1)}, a podobieństwo najlepszej propozycji '
             f'do train {pct(ev.get("test_auto_train_sim"), 0)}. Tokeny tego nie zmieniają; pomaga próbkowanie (T6).</li>'
             '<li><b>Geometria jest przybliżona.</b> Liczymy ją z 20 konformerów samego linkera (bez warheadu, ligandu E3 i białek), a klasy kąta i kształtu mają progi względne. '
