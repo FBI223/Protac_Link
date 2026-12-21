@@ -43,8 +43,8 @@ from protac_link.training.generation import evaluate_generation, random_subset
 from protac_link.training.honest_generation import HonestContext, evaluate_honest
 from protac_link.training.models import MODEL_CLASSES
 from protac_link.training.train_utils import (LengthBucketTrainer, batch_plan, check_position_limits, df_to_md,
-                                              build_train_dataset, free_memory, get_lengths, length_limits, load_tokenizer,
-                                              make_collator, make_preprocess, make_training_args, tokenize_dataset)
+                                              build_train_dataset, free_memory, get_lengths, length_limits, load_pretrained,
+                                              load_tokenizer, make_collator, make_preprocess, make_training_args, md_table, tokenize_dataset)
 
 # ----------------------------------------------------------------------
 # USTAWIENIA (edytuj tutaj; reszta parametrów w config.yaml)
@@ -62,6 +62,14 @@ AUTO_BEAMS = 10                # propozycji beam search w trybie AUTO: top-3/5/1
 SAMPLE_PROMPTS = 200           # ile zapytań z testu do próbkowania wielu linkerów (0 = pomiń)
 SAMPLES_PER_PROMPT = 10        # ile linkerów próbkować na jedno zapytanie
 GEN_KW = dict(batch_size=128, max_new=64, temperature=1.0, top_p=0.95)   # max_new: linker <= 30 atomów, p99 targetu to 8 tokenów
+# Nowe linkery zamiast odtwarzania (honest_generation.novelty_yield): próbkowanie n propozycji w kilku temperaturach i beam search na tych samych zapytaniach
+NOVELTY_PROMPTS = 300          # ile zapytań z testu (0 = pomiń tę ocenę)
+NOVELTY_SAMPLES = 50           # propozycji na zapytanie w próbkowaniu
+NOVELTY_TEMPS = (0.7, 1.0, 1.3)
+# Spełnianie żądanej odległości [DIST_n] (honest_generation.distance_control; tylko gdy dane mają token odległości, use_dist_token)
+DIST_PROMPTS = 300             # ile zapytań z testu (0 = pomiń); każde daje 3 żądania + kontrolę bez żądania
+DIST_SAMPLES = 10              # propozycji na żądanie
+GEOM_PROCS = 16                # procesy liczące konformery wygenerowanych linkerów
 SAVE_MODEL = True              # zapis najlepszego modelu do finetuned_models/<przebieg>/
 NUM_PROC = 8                   # procesy tokenizacji (zbiory są małe)
 NUM_WORKERS = 4                # procesy dataloadera
@@ -194,6 +202,59 @@ def build_report():
                      "*ref_len_tv* i *ref_type_tv* to odniesienie: tyle różni się rozkład linkerów train od linkerów testu, więc niżej niż to nie trzeba schodzić. "
                      "To filtr na oczywiste śmieci, a nie dowód działania biologicznego.", "",
                      df_to_md(df[[c for c in plaus_cols if c in df.columns]]), ""]
+        sim_cols = ["run", "test_auto_sim", "test_auto_sim_top3", "test_auto_sim_top10", "test_auto_near_miss", "test_auto_train_sim",
+                    "test_baseline_nn_sim", "test_baseline_nn_sim_top10", "test_baseline_nn_near_miss"]
+        if "test_auto_sim" in df.columns:
+            text += ["### 1c. Podobieństwo do złotego linkera (Tanimoto x 100, bez podpowiedzi)", "",
+                     "Exact liczy tylko identyczny linker; Tanimoto (odcisk Morgana r=2, kotwice `*` zostają) daje częściowy kredyt. "
+                     "*sim*: propozycja nr 1; *sim_top3/10*: najlepsza z k propozycji (czy lista zawiera coś bliskiego wzorcowi). "
+                     "*near_miss*: % przykładów, w których propozycja nr 1 NIE jest złotym linkerem, ale ma Tanimoto >= 0,7. "
+                     "*train_sim*: średnie Tanimoto wyniku do najbliższego linkera z train (blisko 100 = model kopiuje bibliotekę, nie generuje nowych). "
+                     "Kolumny *baseline_nn* to ta sama miara dla najbliższego sąsiada bez uczenia.", "",
+                     df_to_md(df[[c for c in sim_cols if c in df.columns]]), ""]
+        pot_cols = ["run", "test_pot_n", "test_pot_exact_auto", "test_pot_exact_true", "test_pot_exact_wrong", "test_pot_sim_auto",
+                    "test_pot_sim_true", "test_pot_sim_wrong", "test_pot_sensitive"]
+        if "test_pot_exact_true" in df.columns:
+            text += ["### 1d. Czy token potencji [POTENCY_x] steruje generacją", "",
+                     "Tylko przykłady testu z pomiarem DC50 (*pot_n*; kubełek HIGH / MED / LOW z prawdziwego DC50), pozostałe tokeny neutralne, generacja zachłanna. "
+                     "*auto*: bez potencji ([POTENCY_UNK]); *true*: z prawdziwą potencją; *wrong*: średnia z dwóch INNYCH kubełków. *exact* w %, *sim* = Tanimoto do złotego linkera x 100. "
+                     "Jeśli token niesie informację, *true* powinno być wyższe niż *wrong* (i niż *auto*). *sensitive*: % przykładów, w których zmiana kubełka zmienia linker "
+                     "(czy model w ogóle reaguje na token). Próba jest mała (kilkaset przykładów, jedno ziarno), więc różnice rzędu 1-2 pp to szum; "
+                     "to test sterowalności, a nie dowód, że linker da silniejszy degrader.", "",
+                     df_to_md(df[[c for c in pot_cols if c in df.columns]]), ""]
+        if "test_nov_beam_novel" in df.columns:
+            names = [("beam search (10)", "beam")] + [(f"próbkowanie T={t}", f"t{int(round(t * 10)):02d}") for t in NOVELTY_TEMPS]
+            f = lambda k, p, d=1: (f"{best[f'test_nov_{p}_{k}']:.{d}f}" if f"test_nov_{p}_{k}" in best and pd.notna(best[f"test_nov_{p}_{k}"]) else "-")
+            nov_rows = [[n, f("plausible", p), f("distinct", p), f("novel", p, 2), f("queries_novel", p), f("novel_share", p), f("best_sim", p),
+                         f("best_novel_sim", p), f("gold_hit", p), f("any_hit", p)] for n, p in names]
+            text += ["### 1e. Nowe linkery: próbkowanie zamiast beam search (bez podpowiedzi)", "",
+                     f"Exact na linkerach spoza train jest miarą niemal nieosiągalną (jedna para warhead+E3 ma wiele poprawnych linkerów), więc oceniamy, ile NOWYCH "
+                     f"(spoza train) i SENSOWNYCH linkerów model daje: {int(best['test_nov_n'])} zapytań z testu, bez żadnych wskazówek, {NOVELTY_SAMPLES} próbek na zapytanie "
+                     f"(top-p {GEN_KW['top_p']}) w kilku temperaturach wobec beam search na tych samych zapytaniach. *sensowne %*: poprawne, składalne, długość i SA jak w train. "
+                     "*różne*: ile różnych sensownych linkerów na zapytanie; *nowe*: ile z nich spoza train (główna miara); *zapytań z nowym*: % zapytań z co najmniej jednym nowym "
+                     "sensownym linkerem; *udział nowych*: % różnych sensownych linkerów, które są nowe; *Tanimoto*: najlepszy sensowny linker do złotego (x100), *Tanimoto nowy*: "
+                     "to samo tylko wśród nowych; *złoty w puli* i *znany w puli*: % zapytań, w których pula zawiera złoty linker / którykolwiek znany linker dla pary. "
+                     "Wyższa temperatura daje więcej nowych linkerów kosztem sensowności; sensowność to tylko filtr na oczywiste śmieci, nie dowód działania biologicznego.", "",
+                     md_table(["tryb", "sensowne %", "różne", "nowe", "zapytań z nowym %", "udział nowych %", "Tanimoto", "Tanimoto nowy", "złoty w puli %", "znany w puli %"],
+                              nov_rows), ""]
+        if "test_dist_hit_req" in df.columns:
+            g = lambda k, d=1: (f"{best[f'test_dist_{k}']:.{d}f}" if f"test_dist_{k}" in best and pd.notna(best[f"test_dist_{k}"]) else "-")
+            dist_rows = [["trafienie w żądany przedział (±0 Å) %", g("hit_req"), g("hit_auto")],
+                         ["trafienie w żądany lub sąsiedni przedział (±2 Å) %", g("hit_pm1_req"), g("hit_pm1_auto")],
+                         ["błąd względem środka przedziału (Å)", g("mae_req", 2), g("mae_auto", 2)],
+                         ["trafienie, gdy żądanie = prawdziwy przedział złotego linkera %", g("hit_gold_req"), g("hit_gold_auto")],
+                         ["nowe sensowne linkery w żądanym przedziale na żądanie", g("novel_req", 2), g("novel_auto", 2)],
+                         ["żądań z co najmniej jednym takim nowym linkerem %", g("queries_novel_req"), g("queries_novel_auto")],
+                         ["nachylenie w zapytaniu: zmiana uzyskanej odległości (Å) na 1 Å żądania (1 = pełne sterowanie, 0 = brak)", g("slope_req", 2), "0 (z konstrukcji)"]]
+            text += ["### 1f. Czy model spełnia ŻĄDANĄ odległość między końcami linkera ([DIST_n])", "",
+                     f"Zamiast trafiania w linker z bazy sprawdzamy sterowalność: dla {int(best['test_dist_n'])} zapytań z testu żądamy odległości (prawdziwy przedział złotego linkera oraz "
+                     f"±4 Å, {int(best['test_dist_jobs'])} żądań), próbkujemy {DIST_SAMPLES} linkerów na żądanie, liczymy odległość końców wygenerowanych sensownych linkerów z konformerów "
+                     "samego linkera (tak samo jak tokeny w danych) i sprawdzamy, czy mieści się w żądanym przedziale (szerokość 2 Å). Kolumna *bez żądania* to te same żądania "
+                     "oceniane na próbkach z `[DIST_AUTO]`: pokazuje, ile spełnień wychodzi przypadkiem. Jeśli token działa, kolumna *z żądaniem* jest wyraźnie lepsza, a nachylenie "
+                     "bliskie 1 (przy 0 model ignoruje token). Wiersz o nowych linkerach pokazuje, ile NOWYCH linkerów spełnia zadaną geometrię (te nie muszą być w bazie). "
+                     f"Linkerów bez konformerów (pominięte): {g('geom_fail')}%. Geometria to konformery samego linkera, nie kompleksu trójskładnikowego, a przedziały są względne "
+                     "(kwartyle linkerów z baz); to test sterowalności, nie dowód biologiczny. Jedno ziarno, kilkaset zapytań: różnice rzędu 1-2 pp to szum.", "",
+                     md_table(["miara", "z żądaniem", "bez żądania ([DIST_AUTO])"], dist_rows), ""]
         if "test_pred_len_within1" in df.columns:
             text += [f"Klasyfikator podpowiedzi (test): długość ±1 {best['test_pred_len_within1']:.0f}%, typ {best['test_pred_type_acc']:.0f}%, "
                      f"rozpiętość ±1 {best['test_pred_span_within1']:.0f}%.", ""]
@@ -239,11 +300,8 @@ def run_finetune(run, lr, run_name, raw, rows, train_linkers, cache, honest=None
 
     model = trainer = None
     try:
-        model = MODEL_CLASSES[model_type].from_pretrained(os.path.join(PRETRAINED_DIR, f"{model_type}_{tok_type}_pretrained"))
-        if model.get_input_embeddings().num_embeddings != len(tokenizer):
-            raise ValueError(f"Rozmiar słownika modelu ({model.get_input_embeddings().num_embeddings}) różni się od "
-                             f"tokenizera ({len(tokenizer)}): fine-tuning musi używać TEGO SAMEGO tokenizera co pretraining. "
-                             f"Jeśli przebudowałeś tokenizer po pretreningu, powtórz pretraining.")
+        # tokeny dopisane na końcu słownika (geometria linkera) dostają nowe embeddingi; inna różnica słowników = błąd (patrz load_pretrained)
+        model = load_pretrained(MODEL_CLASSES[model_type], os.path.join(PRETRAINED_DIR, f"{model_type}_{tok_type}_pretrained"), tokenizer)
         check_position_limits(model, model_type, max_in, max_tgt)
 
         trainer, info = fit(model, tokenizer, cache["train_ds"], cache["val_ds"], lr=lr, run_name=run_name,
@@ -262,7 +320,11 @@ def run_finetune(run, lr, run_name, raw, rows, train_linkers, cache, honest=None
                                  n_sample_prompts=SAMPLE_PROMPTS, samples_per_prompt=SAMPLES_PER_PROMPT, **GEN_KW)
         result.update({f"test_{k}": v for k, v in gm.items()})   # to jest tryb ORACLE (podpowiedzi ze złotego linkera): górna granica
         if honest is not None:                                   # tryb AUTO (wynik główny), PRED i baseline'y bez podpowiedzi
-            hm = evaluate_honest(model, tokenizer, test_rows, add_eos, max_in, train_linkers, honest, beams=AUTO_BEAMS, **GEN_KW)
+            novelty = dict(n_prompts=NOVELTY_PROMPTS, n_samples=NOVELTY_SAMPLES, temps=NOVELTY_TEMPS, seed=SEED) if NOVELTY_PROMPTS else None
+            distance = dict(n_prompts=DIST_PROMPTS, n_samples=DIST_SAMPLES, procs=GEOM_PROCS, seed=SEED,
+                            cache_path=abspath(CFG["data"].get("linker_geometry", {}).get("cache", "DATASETS/linker_geometry.csv"))) if DIST_PROMPTS else None
+            hm = evaluate_honest(model, tokenizer, test_rows, add_eos, max_in, train_linkers, honest, beams=AUTO_BEAMS,
+                                 novelty=novelty, distance=distance, **GEN_KW)
             result.update({f"test_{k}": v for k, v in hm.items()})
             result.update({f"leak_{k}": v for k, v in honest.leakage.items()})
 

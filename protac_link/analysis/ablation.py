@@ -17,8 +17,13 @@ Warianty (słownik VARIANTS; aktywne wybierasz w ACTIVE):
   baseline_freq     BEZ uczenia, ale Z podpowiedziami: najczęstszy linker z train o zadanej długości, typie i rozpiętości (oracle)
   baseline_freq_auto BEZ uczenia i BEZ podpowiedzi: najczęstszy linker z train
   baseline_nn       BEZ uczenia i BEZ podpowiedzi: linker z najbardziej podobnej pary warhead+E3 z train (baseline do pobicia)
+  plus_dist / plus_angle / plus_shape / plus_geom   (KONCEPCJE, 1 ziarno) dopisują tokeny geometrii linkera z konformerów samego linkera:
+                    [DIST_n] (odległość końców), [ANG_x] (kąt wyjść), [SHAPE_x] (ROD / MID / COMPACT); dane z prepare_finetune_data (kolumny *_class)
+  no_dist / no_angle / no_shape / no_geom   (KONCEPCJE, 1 ziarno) odwrotność: usuwają te tokeny z danych, które je mają (use_*_token w config.yaml);
+                    bez tokenów w danych są tożsame z `pretrained`
   no_len_type       bez [L_n] i [LINK_x]            -> ile daje kontrola długości i typu linkera
   no_span           bez [SPAN_n] (zostaje [L_n])    -> ile daje token rozpiętości (liczba wiązań między punktami przyłączenia)
+  no_potency        bez [POTENCY_x] (kubełek DC50)  -> czy token potencji coś zmienia w wyniku AUTO (ma sens tylko przy data.finetune_conditioning.use_potency_token)
   no_cond           bez żadnych tokenów sterujących -> model "czysty"
   no_dropout        w train tokeny zawsze jawne (bez [L_AUTO], [LINK_AUTO], [SPAN_AUTO], [E3_ANY], [TGT_ANY]) -> ile daje dropout tokenów
   augment           z losową notacją SMILES warheadu i E3 w treningu (augment_smiles; domyślnie wyłączona) -> porównanie z bazą bez augmentacji
@@ -58,14 +63,14 @@ from protac_link.analysis.honest_eval import (HintPredictor, NeighbourBaseline, 
 from protac_link.analysis.stats import mean_sd, paired_bootstrap
 from protac_link.common.chem import canon, heavy_atoms
 from protac_link.common.config import abspath
-from protac_link.common.protac_format import SPAN_MAX, linker_span, linker_type
+from protac_link.common.protac_format import ANG_TOKENS, DIST_TOKENS, SHAPE_TOKENS, SPAN_MAX, linker_span, linker_type
 from protac_link.training import finetune as ft
-from protac_link.training.generation import (assemble_ok, build_prompts, check_sample, generate, pair_key, parse_input,
+from protac_link.training.generation import (COND_TOKEN, assemble_ok, build_prompts, check_sample, generate, pair_key, parse_input,
                                               parse_span, quality_means, random_subset, reference_sets)
 from protac_link.training.honest_generation import Plausibility, candidate_metrics, neutralize, novel_target_mask   # wspólne z finetune.py
 from protac_link.training.models import MODEL_CLASSES, get_model
 from protac_link.training.train_utils import (build_train_dataset, check_position_limits, free_memory, length_limits,
-                                              load_tokenizer, make_preprocess, md_table, tokenize_dataset)
+                                              load_pretrained, load_tokenizer, make_preprocess, md_table, tokenize_dataset)
 
 # ----------------------------------------------------------------------
 # Parametry uczenia z config.yaml (wspólne z finetune.py)
@@ -81,11 +86,12 @@ PATIENCE = ft.PATIENCE                           # epoki bez poprawy eval_loss, 
 MODE = "run"                       # "run" = licz brakujące przebiegi i zrób podsumowanie; "report" = tylko podsumowanie
 MODELS = ["bart"]                  # które modele z config.yaml (obecnie tylko BART)
 #SEEDS = [0, 1, 2]                  # ziarna (więcej = pewniejsze wnioski; min. 2, żeby policzyć odchylenie)
-SEEDS = [0, 1, 2]                  # ziarna (więcej = pewniejsze wnioski; min. 2, żeby policzyć odchylenie)
+#SEEDS = [0, 1]                  # 2 ziarna: odchylenie standardowe z ziaren, ale dwa razy dłużej
+SEEDS = [0]                     # SZYBKO: jedno ziarno. Różnica to jeden przebieg, więc ufaj tylko testowi bootstrapu (zmienność przykładów testu), a nie kilku pp bez przedziału ufności
 # Parametry uczenia (LR, epoki, patience) są w config.yaml (training.finetune); LR wariantów z pretreningiem to najlepszy z wyników finetune.py (best_ft_lr).
 STOP_RULE = "val_loss"             # "val_loss" = early stopping + epoka z najniższym val loss; "fixed" = MAX_EPOCHS epok, ostatni model
 #RUN_TAG = ""                       # etykieta dopisywana do katalogu wyników, np. "v2" -> ablation_runs_target_v2 ("" = bez etykiety)
-RUN_TAG = "full"
+RUN_TAG = "v5"                     # v5 = jak v4 (patenty, [POTENCY_x], geometria, tryb "same tokeny sterujące"), ale BEZ patentów w train; wyniki w ablation_runs_target_v5
 BASELINE = "pretrained"
 
 VARIANTS = {
@@ -96,7 +102,20 @@ VARIANTS = {
     "baseline_nn":      dict(init="baseline", kind="nn"),             # bez podpowiedzi: linker najbardziej podobnej pary z train
     "no_len_type":      dict(init="pretrained", strip=["len", "type"]),
     "no_span":          dict(init="pretrained", strip=["span"]),
-    "no_cond":          dict(init="pretrained", strip=["len", "type", "span", "e3", "tgt"]),
+    # KONCEPCJE (eksploracyjne, "seeds": jedno ziarno): czy nowy token coś daje. Porównanie jest z `pretrained` z TYM SAMYM ziarnem (sparowany bootstrap),
+    # a różnice rzędu 1-2 pp przy n testu ~2,6 tys. to szum; obiecujący wynik powtórz na 3 ziarnach (usuń "seeds" z wariantu).
+    "no_potency":       dict(init="pretrained", strip=["pot"], seeds=[0]),       # bez [POTENCY_x]: ile daje token potencji (DC50)
+    "plus_dist":        dict(init="pretrained", add=["dist"], seeds=[0]),         # + [DIST_n]: odległość końców linkera (konformery linkera)
+    "plus_angle":       dict(init="pretrained", add=["ang"], seeds=[0]),          # + [ANG_x]: kąt między kierunkami wyjścia z linkera
+    "plus_shape":       dict(init="pretrained", add=["shape"], seeds=[0]),        # + [SHAPE_x]: pałeczka / dysk / kula
+    "plus_geom":        dict(init="pretrained", add=["dist", "ang", "shape"], seeds=[0]),   # wszystkie trzy tokeny geometrii
+    # odwrotność plus_*: dla danych z już włączonymi use_dist_token / use_angle_token / use_shape_token (config.yaml, po prepare_finetune_data) baza `pretrained` ma
+    # te tokeny, a te warianty usuwają je z wejścia: "ile daje token". Przy danych bez tych tokenów są tożsame z `pretrained` (nie licz ich wtedy).
+    "no_dist":          dict(init="pretrained", strip=["dist"], seeds=[0]),
+    "no_angle":         dict(init="pretrained", strip=["ang"], seeds=[0]),
+    "no_shape":         dict(init="pretrained", strip=["shape"], seeds=[0]),
+    "no_geom":          dict(init="pretrained", strip=["dist", "ang", "shape"], seeds=[0]),
+    "no_cond":          dict(init="pretrained", strip=["len", "type", "span", "e3", "tgt", "pot", "dist", "ang", "shape"]),
     "no_dropout":       dict(init="pretrained", no_dropout=True),
     "augment":          dict(init="pretrained", augment=True),        # augmentacja SMILES jest domyślnie wyłączona (ablacja: brak efektu)
     "pretrained_25pct": dict(init="pretrained", frac=0.25),
@@ -106,7 +125,14 @@ VARIANTS = {
 }
 # Tokeny [E3_x]/[TGT_x] i augmentacja są domyślnie wyłączone w config.yaml, więc nie ma wariantów "bez nich" (byłyby tożsame z `pretrained`).
 # Pytanie odwrotne ("czy ich dodanie coś daje?") wymaga włączenia flag finetune_conditioning / augment_smiles w config.yaml.
-ACTIVE = list(VARIANTS)   # baseline_* liczą się raz, bez uczenia
+#ACTIVE = list(VARIANTS)   # wszystkie warianty (w tym scratch, augment, krzywa uczenia: długo); baseline_* liczą się raz, bez uczenia
+# Sprawdzenie nowych tokenów (2 ziarna bazy + 1 ziarno na koncepcję): potencja i geometria linkera. no_dist / no_angle / no_shape / no_geom dopiero, gdy włączysz use_*_token w config.yaml.
+# Pełne sprawdzenie "co pomaga, co szkodzi" na danych v4 (patenty, [POTENCY_x], geometria, tryb "same tokeny sterujące"): pretraining, długość i typ, rozpiętość, wszystkie
+# tokeny naraz, dropout tokenów, potencja i geometria (dane mają już tokeny geometrii, więc plus_* byłyby tożsame z bazą; zamiast nich no_*). Baza `pretrained` i warianty bez
+# "seeds" liczą się na ziarnach z SEEDS (teraz jedno), koncepcje (no_potency, no_dist, ...) zawsze na jednym.
+# no_angle i no_shape pominięte (no_geom usuwa wszystkie trzy tokeny geometrii naraz, no_dist samą odległość); dodaj je, jeśli no_geom coś pokaże.
+ACTIVE = ["pretrained", "scratch", "baseline_nn", "no_len_type", "no_span", "no_cond", "no_dropout",
+          "no_potency", "no_dist", "no_geom"]
 
 TEST_GEN_SAMPLES = None            # ile przykładów testu do oceny (None = wszystkie)
 TOPK = 5                           # beam search w trybie AUTO: czy złoty linker jest w top-k
@@ -124,7 +150,10 @@ RESULTS_DIR = os.path.join(OUT_DIR, "results")
 PER_EX_DIR = os.path.join(OUT_DIR, "per_example")
 
 FAMILY_RE = {"len": r"\[L_[A-Za-z0-9]+\]", "type": r"\[LINK_[A-Za-z]+\]", "span": r"\[SPAN_[A-Za-z0-9]+\]",
-             "e3": r"\[E3_[A-Za-z0-9]+\]", "tgt": r"\[TGT_[A-Za-z_]+\]"}
+             "e3": r"\[E3_[A-Za-z0-9]+\]", "tgt": r"\[TGT_[A-Za-z_]+\]", "pot": r"\[POTENCY_[A-Z]+\]",
+             "dist": r"\[DIST_[A-Z0-9]+\]", "ang": r"\[ANG_[A-Z0-9]+\]", "shape": r"\[SHAPE_[A-Z]+\]"}
+# warianty "plus_*": rodzina -> (kolumna zbioru z klasą, tablica tokenów); tokeny dopisujemy do wejścia, jeśli danych nie mają ich z prepare_finetune_data
+ADD_FAMILIES = {"dist": ("dist_class", DIST_TOKENS), "ang": ("ang_class", ANG_TOKENS), "shape": ("shape_class", SHAPE_TOKENS)}
 AUTO_KEYS = ("auto_valid", "auto_exact", "auto_all_ok", "auto_top5")   # ocena na wejściach BEZ wskazówek (wszystkie tokeny neutralne)
 PRED_KEYS = ("pred_valid", "pred_exact")                        # ocena z podpowiedziami PRZEWIDZIANYMI z warheadu i E3
 # exact liczony tylko na przykładach, których złotego linkera NIE ma w train (poza nimi NaN): miara prawdziwej generacji
@@ -141,16 +170,50 @@ def strip_families(inp, families):
 
 
 def undo_dropout(inp, row):
-    """Podstaw jawne wartości w miejsce [L_AUTO], [LINK_AUTO], [SPAN_AUTO], [E3_ANY], [TGT_ANY] (z kolumn zbioru)."""
+    """Podstaw jawne wartości w miejsce [L_AUTO], [LINK_AUTO], [SPAN_AUTO], [E3_ANY], [TGT_ANY], [POTENCY_UNK] (z kolumn zbioru)."""
     for tok, col, fmt in (("[L_AUTO]", "linker_len", "[L_{}]"), ("[LINK_AUTO]", "linker_type", "[LINK_{}]"),
                           ("[SPAN_AUTO]", "linker_span", "[SPAN_{}]"), ("[E3_ANY]", "e3_class", "[E3_{}]"),
-                          ("[TGT_ANY]", "warhead_type", "[TGT_{}]")):
+                          ("[TGT_ANY]", "warhead_type", "[TGT_{}]"), ("[POTENCY_UNK]", "potency", "[POTENCY_{}]")):
+        if col not in row.index:                              # starszy plik bez kolumny potency: ten token zostaje, jak był
+            continue
         val = row[col]
         if isinstance(val, (float, np.floating)) and np.isfinite(val) and float(val).is_integer():
             val = int(val)                                    # kolumna z brakami wczytuje się jako float (np. 6.0)
-        if tok in inp and isinstance(val, (str, int, np.integer)) and str(val) not in ("AUTO", "ANY", "nan"):
+        if tok in inp and isinstance(val, (str, int, np.integer)) and str(val) not in ("AUTO", "ANY", "UNK", "nan"):
             inp = inp.replace(tok, fmt.format(min(val, SPAN_MAX) if col == "linker_span" else val))
     return inp
+
+
+def add_tokens(df, families, train, p_drop, seed, no_dropout=False):
+    """
+    Dopisuje do wejścia tokeny rodzin z `families` (dist / ang / shape) z kolumn zbioru, zaraz po ostatnim tokenie sterującym; rodzina, którą wejście
+    już ma (data z włączoną flagą w config.yaml), zostaje bez zmian. Dropout jak w prepare_finetune_data, tylko w train: w przykładzie, w którym
+    wszystkie tokeny długości, typu i rozpiętości są neutralne, nowe tokeny też są neutralne (AUTO); w pozostałych każdy token osobno z p_drop.
+    val i test dostają prawdziwe wartości (a ocena AUTO neutralizuje je przez honest_generation.neutralize).
+    """
+    missing = [ADD_FAMILIES[f][0] for f in families if ADD_FAMILIES[f][0] not in df.columns]
+    if missing:
+        raise SystemExit(f"Warianty plus_* potrzebują kolumn {missing} w danych fine-tuningu: uruchom prepare_finetune_data.py "
+                         f"(liczy geometrię linkera, data/linker_geometry.py).")
+    rng = np.random.default_rng(seed + 1000)
+    cols = {f: df[ADD_FAMILIES[f][0]].tolist() for f in families}
+    out = []
+    for n, inp in enumerate(df["input"]):
+        toks = inp.split(" ")
+        k = 0
+        while k < len(toks) and COND_TOKEN.match(toks[k]):
+            k += 1
+        neutral_all = train and not no_dropout and inp.startswith("[L_AUTO] [LINK_AUTO] [SPAN_AUTO]")
+        new = []
+        for f in families:
+            if re.search(FAMILY_RE[f], inp):
+                continue
+            cls = str(cols[f][n])
+            if neutral_all or (train and not no_dropout and rng.random() < p_drop):
+                cls = "AUTO"
+            new.append(ADD_FAMILIES[f][1][cls])
+        out.append(" ".join(toks[:k] + new + toks[k:]))
+    return out
 
 
 def variant_data(vcfg, seed):
@@ -162,11 +225,21 @@ def variant_data(vcfg, seed):
         if missing:
             raise SystemExit(f"Wariant no_dropout potrzebuje kolumn {missing} w {ft.DATA.train} (z prepare_finetune_data.py).")
         tr["input"] = [undo_dropout(r["input"], r) for _, r in tr.iterrows()]
+    add = vcfg.get("add", [])
+    if add:
+        p_drop = float(ft.CFG["data"].get("token_dropout", 0.1))
+        tr["input"] = add_tokens(tr, add, True, p_drop, seed, vcfg.get("no_dropout", False))
+        va["input"] = add_tokens(va, add, False, p_drop, seed)
+        te_check = list(zip(te["input"], te["target"]))                 # pierwotne wejście testu: warunki (długość, typ, rozpiętość) liczymy z niego
+        te = te.assign(input=add_tokens(te, add, False, p_drop, seed))
     if vcfg.get("frac", 1.0) < 1.0:
         tr = tr.sample(frac=vcfg["frac"], random_state=seed)
 
     def rows(df):
         return list(zip([strip_families(i, fams) for i in df["input"]], df["target"]))
+
+    if add:
+        return rows(tr), rows(va), rows(te), te_check
 
     return rows(tr), rows(va), rows(te), list(zip(te["input"], te["target"]))
 
@@ -435,7 +508,7 @@ def run_one(run_cfg, variant, vcfg, seed, run_name, train_linkers):
     if scratch:
         model = get_model(model_type, len(tokenizer), tokenizer.pad_token_id, tokenizer.bos_token_id, tokenizer.eos_token_id)
     else:
-        model = MODEL_CLASSES[model_type].from_pretrained(os.path.join(ft.PRETRAINED_DIR, f"{model_type}_{tok_type}_pretrained"))
+        model = load_pretrained(MODEL_CLASSES[model_type], os.path.join(ft.PRETRAINED_DIR, f"{model_type}_{tok_type}_pretrained"), tokenizer)
     check_position_limits(model, model_type, max_in, max_tgt)
 
     lr = SCRATCH_LR if scratch else best_ft_lr(model_type)
@@ -511,7 +584,9 @@ MAIN_METRICS = [("val_eval_loss", "val loss", 3), ("test_auto_exact", "AUTO exac
                 ("test_auto_novel", "AUTO novel %", 1), ("epochs_run", "epoki", 1)]
 PLAUS_METRICS = [("test_auto_top3_any", "top3_any %", 1), ("test_auto_top5_any", "top5_any %", 1), ("test_auto_plausible", "sensowny %", 1),
                  ("test_auto_beam_plausible", "sensowne w beam %", 1), ("test_auto_beam_distinct", "różne sensowne", 2),
-                 ("test_auto_len_tv", "rozkład długości TV %", 1), ("test_auto_type_tv", "rozkład typu TV %", 1)]
+                 ("test_auto_len_tv", "rozkład długości TV %", 1), ("test_auto_type_tv", "rozkład typu TV %", 1),
+                 ("test_auto_sim", "Tanimoto do wzorca %", 1), ("test_auto_sim_top10", "Tanimoto top10 %", 1),
+                 ("test_auto_near_miss", "prawie trafienia %", 1), ("test_auto_train_sim", "Tanimoto do train %", 1)]
 PRED_METRICS = [("test_pred_exact", "PRED exact %", 1), ("test_pred_exact_novel", "PRED exact na nowych %", 1),
                 ("test_pred_valid", "PRED valid %", 1), ("pred_len_within1", "podp. długość ±1 %", 1),
                 ("pred_type_acc", "podp. typ %", 1), ("pred_span_within1", "podp. rozpiętość ±1 %", 1)]
@@ -522,9 +597,20 @@ REPORT_METRICS = [("val_eval_loss", "val loss", 3), ("test_valid", "valid %", 1)
                   ("test_sample_distinct_ok", "distinct_ok", 2), ("epochs_run", "epoki", 1)]
 
 
-def per_example(d, variant, key):
-    """Flagi danego wariantu uśrednione po ziarnach (jeden wektor na przykład testowy)."""
-    arrs = [np.load(os.path.join(PER_EX_DIR, f"{r}.npz"))[key] for r in d[d["variant"] == variant]["run"]]
+def seeds_of(variant):
+    """Ziarna wariantu: baseline'y bez uczenia jedno; warianty-koncepcje ("seeds" w VARIANTS) tylko wskazane; reszta wszystkie SEEDS."""
+    v = VARIANTS[variant]
+    if v["init"] == "baseline":
+        return SEEDS[:1]
+    return list(v["seeds"]) if "seeds" in v else list(SEEDS)
+
+
+def per_example(d, variant, key, seeds=None):
+    """Flagi danego wariantu uśrednione po ziarnach (jeden wektor na przykład testowy); seeds = tylko te ziarna (sparowanie z wariantem 1-ziarnowym)."""
+    g = d[d["variant"] == variant]
+    if seeds is not None:
+        g = g[g["seed"].isin(seeds)]
+    arrs = [np.load(os.path.join(PER_EX_DIR, f"{r}.npz"))[key] for r in g["run"]]
     return np.nanmean(np.vstack(arrs), axis=0) if arrs else None
 
 
@@ -552,6 +638,8 @@ def report_model(model, d):
             "`top-k_any`: któraś z k propozycji beam search to KTÓRYKOLWIEK znany linker dla tej pary warhead+E3 (exact jest surowy, bo para ma często kilka linkerów). "
             "`sensowny`: poprawny, składalny między warhead i E3, długość i SA w zakresie linkerów z train. `różne sensowne`: ile różnych sensownych propozycji "
             "na zapytanie. `TV`: odległość rozkładu długości / typu wygenerowanych linkerów od rozkładu linkerów testu (0 = identyczne). "
+            "`Tanimoto do wzorca`: podobieństwo (x100) propozycji nr 1 do złotego linkera (top10: najlepsza z 10); `prawie trafienia`: propozycja inna niż "
+            "złoty linker, ale Tanimoto >= 0,7; `Tanimoto do train`: jak blisko najbliższego linkera z train (100 = kopia). "
             "Miary zagregowane (średnia ± odchylenie z ziaren), bez testów istotności; dla baseline'ów bez uczenia brak części kolumn.", "",
             md_table(heads(PLAUS_METRICS), trows["plaus"]), "",
             *(["### 2. Podpowiedzi PRZEWIDZIANE z warheadu i E3 (PRED)", "",
@@ -570,7 +658,9 @@ def report_model(model, d):
             verdict_key = "exact" if v == "baseline_freq" else "all_ok"
             cells = [v]
             for key in ("auto_exact", "auto_top5", "auto_exact_novel", "pred_exact", "exact", "all_ok"):
-                a, b = per_example(d, v, key), per_example(d, BASELINE, key)
+                # wariant 1-ziarnowy (koncepcja) porównujemy z bazą na TYM SAMYM ziarnie (sparowanie); pozostałe: średnia po wszystkich ziarnach
+                vs = VARIANTS[v].get("seeds")
+                a, b = per_example(d, v, key), per_example(d, BASELINE, key, vs)
                 if v == "baseline_freq" and key == "all_ok":      # spełnione z konstrukcji: różnica nic nie mówi
                     cells.append("n/d (z konstrukcji)")
                     continue
@@ -584,8 +674,9 @@ def report_model(model, d):
                         else "nie różni się istotnie od bazy"
                     where = {"auto_exact": "(wejście BEZ wskazówek, tokeny neutralne) ", "pred_exact": "(podpowiedzi PRZEWIDZIANE) ",
                              "auto_exact_novel": "(BEZ wskazówek, tylko linkery spoza train) "}.get(key, "")
+                    expl = " [EKSPLORACYJNIE: 1 ziarno, bez oceny zmienności ziaren; powtórz na kilku ziarnach przed wnioskiem]" if vs else ""
                     conclusions.append(f"- {model}: wariant **{v}** {verdict} pod względem {key} {where}"
-                                       f"({mean:+.1f} pp, 95% CI [{lo:+.1f}; {hi:+.1f}], p={p:.3f}).")
+                                       f"({mean:+.1f} pp, 95% CI [{lo:+.1f}; {hi:+.1f}], p={p:.3f}).{expl}")
             diff_rows.append(cells)
         text += [f"### Różnice względem `{BASELINE}` (punkty procentowe, 95% CI, sparowany bootstrap)", "",
                  md_table(["wariant", "AUTO exact", "AUTO top5", "AUTO exact na nowych", "PRED exact", "exact (oracle)", "all_ok (oracle)"],
@@ -593,6 +684,10 @@ def report_model(model, d):
                  "> Przedziały ufności (bootstrap po przykładach testowych) uwzględniają tylko zmienność przykładów testu, "
                  "**nie** zmienność ziaren (inicjalizacji i kolejności danych). Przy kilku ziarnach oceniaj różnicę razem z "
                  "odchyleniem standardowym z tabeli powyżej.",
+                 ">",
+                 "> Warianty-koncepcje (`plus_*`, `no_dist`, `no_angle`, `no_shape`, `no_geom`, `no_potency`) liczą się na JEDNYM ziarnie i są porównywane z `pretrained` "
+                 "z tego samego ziarna. To sito eksploracyjne: jedno ziarno nie pokazuje zmienności inicjalizacji, więc różnice rzędu 1-2 pp to szum; "
+                 "obiecujący wariant powtórz na kilku ziarnach (usuń `seeds` z jego definicji w VARIANTS).",
                  ">",
                  "> `AUTO exact` = trafienie w linker z bazy, gdy wszystkie tokeny sterujące są neutralne ([L_AUTO] itd.): GŁÓWNA miara; tylko ona "
                  "pokazuje wartość dropoutu tokenów, bo test z pełnymi tokenami go nie sprawdza. `na nowych` = tylko przykłady z linkerem "
@@ -672,8 +767,8 @@ def main():
     if unknown:
         raise SystemExit(f"Nieznane warianty w ACTIVE: {unknown}. Dostępne: {list(VARIANTS)}")
     cfg_models = {m["type"]: m for m in ft.TRAIN_CFG["models"]}
-    # wariant bez uczenia jest deterministyczny: jedno ziarno wystarcza
-    todo = [(m, v, s) for m in MODELS for v in ACTIVE for s in (SEEDS[:1] if VARIANTS[v]["init"] == "baseline" else SEEDS)]
+    # wariant bez uczenia jest deterministyczny: jedno ziarno wystarcza; warianty-koncepcje ("seeds" w VARIANTS) liczą się tylko na wskazanych ziarnach
+    todo = [(m, v, s) for m in MODELS for v in ACTIVE for s in seeds_of(v)]
     todo = [t for t in todo if RECOMPUTE or not os.path.exists(os.path.join(RESULTS_DIR, f"{t[0]}_{t[1]}_s{t[2]}.json"))]
     print(f"Do policzenia: {len(todo)} przebiegów (modele {MODELS} x warianty {ACTIVE} x ziarna {SEEDS})")
 
