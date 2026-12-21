@@ -17,6 +17,10 @@ data:
   token_dropout_all: 0.25       # prawdopodobieństwo, że w przykładzie WSZYSTKIE tokeny sterujące są neutralne naraz ([L_AUTO] [LINK_AUTO] [SPAN_AUTO]).
                                 # Wcześniej było tylko niezależne losowanie: wejście bez żadnej wskazówki trafiało się w ~0,001-0,01% przykładów,
                                 # więc tryb AUTO (ocena bez wskazówek) był dla modelu nowością i dropout nic nie dawał.
+  steering_only_fraction: 0.15  # ułamek wierszy train, w których [L_n] [LINK_x] [SPAN_n] są neutralne, a [POTENCY_x] i tokeny geometrii ([DIST_n] [ANG_x] [SHAPE_x]) zostają
+                                # z prawdziwymi wartościami (tryb "same tokeny sterujące"). Bez niego sama geometria / potencja przy neutralnej długości prawie nie występowała
+                                # w danych (szansa ok. 0,1^3), więc model ich nie używał: test sterowalności dał nachylenie 0. 0 = wyłączone. Ma sens tylko z włączonymi
+                                # use_potency_token / use_*_token.
   # Wagi typów linkera w pretreningu (data_prep). Waga < 1 = tyle cięć danego typu zostaje (reszta losowo odrzucona).
   # Waga > 1 = (waga - 1) dodatkowych losowych zapisów SMILES kotwic tego samego cięcia, więc to NIE jest dokładny mnożnik liczby wierszy:
   # przy num_augmentations = 1 wiersze na cięcie rosną z 2 do 2 + (waga - 1), czyli PEG 6 daje ok. 3,5x, ALKYL 2 daje 1,5x.
@@ -45,8 +49,10 @@ data:
   # Patenty (PROTAC_PATENTDB): dodatkowe przykłady WYŁĄCZNIE do train fine-tuningu. Najpierw: python -m protac_link.data.convert_databases --only patents.
   # Split val/test jest ustalany na samych bazach, więc val i test są takie same jak bez patentów; wiersze patentowe, które mogłyby je zanieczyścić, odpadają.
   # NIE dodawać patentów do pretreningu: analogi testowych warheadów zanieczyściłyby ocenę.
+  # DOMYŚLNIE WYŁĄCZONE: porównanie z patentami i bez (2 ziarna, te same val i test) pokazało, że patenty POGARSZAJĄ wynik główny AUTO (exact -1,4 pp, top-5 -2,2 pp,
+  # nowe linkery w propozycjach 3,7% zamiast 7,6%), a poprawiają tylko ORACLE (exact +3,9 pp). Włącz, jeśli zależy Ci na trybie z podpowiedziami.
   patents:
-    enabled: true
+    enabled: false
     file: "DATASETS/unified/patents.csv"
     require_target: true        # tylko wiersze z celem dopasowanym do UniProt (pewność high); bez celu nie da się sprawdzić przecieku celu
     max_sim_to_eval: 0.7        # odrzuć wiersz, którego warhead ma Tanimoto >= tyle do któregokolwiek warheadu z val/test (0 = bez tego filtra)
@@ -66,6 +72,17 @@ data:
     # test_groups: ["VHL"]        # opcjonalnie: jawnie wskaż grupy do testu (dla target / e3 / warhead_scaffold...); dla target to etykieta grupy, np. "U:O60885"
     # val_groups: []
 
+  # Geometria 3D linkera (konformery samego linkera, data/linker_geometry.py); wynik w pliku podręcznym, liczone tylko brakujące linkery
+  linker_geometry:
+    cache: "DATASETS/linker_geometry.csv"
+
+  # Tokeny geometrii linkera w PRETRAININGU: WYŁĄCZONE (pretraining zostaje bez konformerów; geometria liczy się tylko dla fine-tuningu, patrz linker_geometry
+  # i use_*_token niżej). Opcja na przyszłość: data/pretrain_geometry.py dopisuje tokeny do wyniku data_prep.py (ok. 1 mln unikalnych linkerów do policzenia,
+  # ok. 1,5-2 h; wynik w OSOBNYM pliku); enabled: true -> pretrain.py czyta ten plik i rozszerza słownik o 25 tokenów na końcu (bez przebudowy tokenizera, ale z NOWYM pretreningiem).
+  pretrain_geometry:
+    enabled: false
+    output_file: "DATASETS/pretraining_dataset_geom.csv"
+
   # Tokeny sterujące w wejściu: [L_n] [LINK_x] [SPAN_n] [E3_x] [TGT_x] warhead <SEP> E3   (reguły w common/protac_format.py)
   #   [L_n] = liczba atomów linkera, [SPAN_n] = liczba wiązań między punktami przyłączenia (efektywna długość: linker z pierścieniem
   #   ma mało atomów, a dużą rozpiętość, albo odwrotnie); [L_n]/[LINK_x]/[SPAN_n] są też w pretreningu, [E3_x] i [TGT_x] tylko w
@@ -73,14 +90,27 @@ data:
   # Wynik ablacji (split target, 3 ziarna): tokeny [E3_x] i [TGT_x] nie zmieniają exact (33,3-33,5% vs 33,0%), więc domyślnie są wyłączone.
   # Pretraining ich nie zawiera (są tylko w fine-tuningu), więc ich usunięcie NIE wymaga nowego pretreningu ani tokenizera: tokeny zostają
   # w słowniku jako nieużywane. Włączenie ich z powrotem = true + ponowne prepare_finetune_data.py.
+  # [POTENCY_x] = kubełek DC50 z baz (HIGH <= 10 nM, MED 10-100 nM, LOW > 100 nM; UNK = brak pomiaru albo token neutralny; progi w common/protac_format.py).
+  # Token jest w tokenizerze od początku (zarezerwowany), więc NIE wymaga nowego tokenizera ani pretreningu. Pomiar ma ok. 17% PROTAC-ów z baz,
+  # reszta dostaje UNK. W ocenie AUTO jest neutralny (UNK). false = jak wcześniej (bez tokenu); zmiana wymaga ponownego prepare_finetune_data.py.
   finetune_conditioning:
     use_e3_token: false
     use_target_token: false
+    use_potency_token: true
+    # Geometria 3D linkera z konformerów SAMEGO linkera (data/linker_geometry.py): [DIST_n] = mediana odległości końców w Å (przedziały co 2 Å),
+    # [ANG_1..4] = kąt między kierunkami wyjścia (kwartyle rozkładu; 4 = końce patrzą najbardziej od siebie), [SHAPE_x] = wydłużenie ROD / MID / COMPACT
+    # (z NPR1; progi i kwartyle w common/protac_format.py: ANG_EDGES, SHAPE_EDGES). Tokeny są dopisywane na
+    # końcu słownika (bez nowego pretreningu; nowe embeddingi uczą się w fine-tuningu). To podpowiedź ze złotego linkera (jak [L_n]): w ocenie AUTO neutralne.
+    # WŁĄCZONE (przebieg v3). Czy coś dają, pokażą warianty ablacji no_dist / no_angle / no_shape / no_geom (1 ziarno); bez tokenów w danych (flagi false) użyj plus_*.
+    use_dist_token: true
+    use_angle_token: true
+    use_shape_token: true
+    # (kolumny dist_med, ang_med, npr1, npr2, dist_class, ang_class, shape_class są w plikach fine-tuningu niezależnie od tych flag)
     min_token_count: 30         # kategoria rzadsza niż tyle -> [LINK_AUTO] / [E3_OTHER] / [TGT_OTHER]
 
 training:
   pretrained_dir: "pretrained_models"
-  finetuned_dir: "finetuned_models"   # dla splitu innego niż 'pair' dostaje sufiks, np. finetuned_models_target
+  finetuned_dir: "finetuned_models_v5"   # dla splitu innego niż 'pair' dostaje sufiks, np. finetuned_models_v5_target. v3 = patenty, [POTENCY_x] + tokeny geometrii linkera [DIST_n] [ANG_x] [SHAPE_x]; v4 = v3 + tryb "same tokeny sterujące" (data.steering_only_fraction); v5 = v4 BEZ patentów (data.patents.enabled: false)
 
   # Modele używane przez pretrain.py, finetune.py i ablation.py. Obsługiwany jest BART (6+6 warstw, ok. 47 mln parametrów).
   models:

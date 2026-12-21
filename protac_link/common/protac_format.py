@@ -5,7 +5,8 @@ Dzięki temu przy generowaniu budujesz wejście dokładnie tak samo jak w trenin
 Format:  [L_<n>] [LINK_<typ>] [SPAN_<n>] [E3_<klasa>] [TGT_<klasa>] <warhead z *> <SEP> <ligand E3 z *>
 [L_n] = liczba ciężkich atomów linkera, [SPAN_n] = liczba wiązań na najkrótszej ścieżce między punktami przyłączenia ("effective length":
 odległość warhead - E3, niezależna od rozgałęzień). W pretreningu są tylko [L_n], [LINK_x] i [SPAN_n] (ogólna chemia nie ma ligandów E3
-ani celów); [E3_x] i [TGT_x] pojawiają się dopiero w fine-tuningu. Wszystkie tokeny istnieją w tokenizerze od początku (tokenization/build_tokenizers.py).
+ani celów); [E3_x], [TGT_x] i [POTENCY_x] (kubełek DC50: HIGH <= 10 nM, MED 10-100 nM, LOW > 100 nM, UNK = brak pomiaru) pojawiają się dopiero
+w fine-tuningu. Wszystkie tokeny istnieją w tokenizerze od początku (tokenization/build_tokenizers.py).
 
 Reguły są celowo proste i czytelne - zmień je tutaj, jeśli chcesz inne kategorie.
 """
@@ -22,6 +23,57 @@ E3_TOKENS = {"CRBN": "[E3_CRBN]", "VHL": "[E3_VHL]", "IAP": "[E3_IAP]", "MDM2": 
              "OTHER": "[E3_OTHER]", "ANY": "[E3_ANY]"}
 TGT_TOKENS = {"KINASE": "[TGT_KINASE]", "NUCLEAR": "[TGT_NUCLEAR]", "EPIGENETIC": "[TGT_EPIGENETIC]",
               "BCL2": "[TGT_BCL2]", "RAS_TF": "[TGT_RAS_TF]", "OTHER": "[TGT_OTHER]", "ANY": "[TGT_ANY]"}
+# Potencja degradacji (DC50 z baz). Tokeny były zarezerwowane w tokenizerze od początku (build_tokenizers.RESERVED_TOKENS), więc nie trzeba go
+# przebudowywać ani powtarzać pretreningu; w pretreningu ich nie ma (jak [E3_x]), uczą się w fine-tuningu. UNK = brak pomiaru albo token neutralny.
+POTENCY_TOKENS = {"HIGH": "[POTENCY_HIGH]", "MED": "[POTENCY_MED]", "LOW": "[POTENCY_LOW]", "UNK": "[POTENCY_UNK]"}
+POTENCY_HIGH_NM = 10.0      # DC50 <= 10 nM = HIGH
+POTENCY_MED_NM = 100.0      # 10-100 nM = MED, > 100 nM = LOW
+
+# Geometria 3D linkera z konformerów SAMEGO linkera (data/linker_geometry.py). Tokeny NIE były zarezerwowane w tokenizerze: train_utils.load_tokenizer
+# dopisuje je na KOŃCU słownika (kolejność poniżej jest częścią formatu), a fine-tuning rozszerza embeddingi pretrenowanego modelu.
+DIST_STEP = 2                                           # [DIST_n]: odległość między końcami linkera w Å, przedział [n, n+2)
+DIST_MAX = 30
+DIST_TOKENS = {"AUTO": "[DIST_AUTO]", **{str(n): f"[DIST_{n}]" for n in range(DIST_STEP, DIST_MAX + 1, DIST_STEP)}}
+# Progi kąta i kształtu to KWARTYLE rozkładu 3445 linkerów z baz (stałe progi dawały prawie jedną klasę: 64% "prosty kąt", 99% "pałeczka", bo kąt
+# mierzony na końcach elastycznego linkera ma medianę ok. 105 stopni, a NPR1 linkera ok. 0,11); klasy są więc porządkowe i względne, nie fizyczne.
+ANG_EDGES = (92.0, 105.0, 114.0)                        # stopnie; [ANG_1] = najbardziej zawinięty ... [ANG_4] = końce patrzą najbardziej od siebie
+ANG_TOKENS = {"AUTO": "[ANG_AUTO]", **{str(i): f"[ANG_{i}]" for i in range(1, len(ANG_EDGES) + 2)}}
+SHAPE_EDGES = (0.09, 0.13)                              # NPR1 (0 = idealna pałeczka); [SHAPE_ROD] bardzo wydłużony, [SHAPE_MID], [SHAPE_COMPACT] bardziej zbity
+SHAPE_TOKENS = {"AUTO": "[SHAPE_AUTO]", "ROD": "[SHAPE_ROD]", "MID": "[SHAPE_MID]", "COMPACT": "[SHAPE_COMPACT]"}
+GEOMETRY_TOKENS = list(DIST_TOKENS.values()) + list(ANG_TOKENS.values()) + list(SHAPE_TOKENS.values())
+
+
+def dist_class(d):
+    """Mediana odległości końców linkera (Å) -> klucz DIST_TOKENS ('2', '4', ... '30'); brak wartości -> 'AUTO'."""
+    try:
+        d = float(d)
+    except (TypeError, ValueError):
+        return "AUTO"
+    if d != d or d < 0:
+        return "AUTO"
+    return str(min(max(int(d // DIST_STEP) * DIST_STEP, DIST_STEP), DIST_MAX))
+
+
+def ang_class(angle):
+    """Mediana kąta (stopnie) między kierunkami wyjścia z linkera -> klucz ANG_TOKENS '1'..'4' (progi ANG_EDGES; 4 = końce patrzą najbardziej od siebie)."""
+    try:
+        a = float(angle)
+    except (TypeError, ValueError):
+        return "AUTO"
+    if a != a:
+        return "AUTO"
+    return str(1 + sum(a >= e for e in ANG_EDGES))
+
+
+def shape_class(npr1, npr2=None):
+    """Wydłużenie linkera z NPR1 (momenty bezwładności; NPR2 jest u linkerów prawie stałe, więc go pomijamy) -> ROD / MID / COMPACT (progi SHAPE_EDGES)."""
+    try:
+        x = float(npr1)
+    except (TypeError, ValueError):
+        return "AUTO"
+    if x != x:
+        return "AUTO"
+    return "ROD" if x < SHAPE_EDGES[0] else "MID" if x < SHAPE_EDGES[1] else "COMPACT"
 
 # ----------------------------------------------------------------------
 # Typ linkera
@@ -117,6 +169,26 @@ def target_class(name):
     return "OTHER"
 
 
+def potency_class(dc50_nm, dc50_op="="):
+    """
+    Kubełek potencji z DC50 w nM: HIGH (<= 10 nM), MED (10-100 nM), LOW (> 100 nM); brak pomiaru -> UNK.
+    Wartość graniczna (operator '<' / '>') daje kubełek tylko wtedy, gdy rozstrzyga go jednoznacznie: '<5' = HIGH, '>500' = LOW;
+    '<50' (HIGH albo MED) i '>20' (MED albo LOW) są niejednoznaczne, więc UNK.
+    """
+    try:
+        v = float(dc50_nm)
+    except (TypeError, ValueError):
+        return "UNK"
+    if v != v or v <= 0:                                   # NaN albo zła wartość
+        return "UNK"
+    op = dc50_op if isinstance(dc50_op, str) else "="
+    if op == "<":
+        return "HIGH" if v <= POTENCY_HIGH_NM else "UNK"
+    if op == ">":
+        return "LOW" if v >= POTENCY_MED_NM else "UNK"
+    return "HIGH" if v <= POTENCY_HIGH_NM else ("MED" if v <= POTENCY_MED_NM else "LOW")
+
+
 def linker_span(linker_smiles):
     """Liczba wiązań na najkrótszej ścieżce między dwoma punktami przyłączenia '*' (None, gdy nie ma dokładnie dwóch '*').
 
@@ -134,10 +206,12 @@ def linker_span(linker_smiles):
 # ----------------------------------------------------------------------
 # Budowa wejścia modelu
 # ----------------------------------------------------------------------
-def build_input(linker_len, warhead, e3, link_type=None, e3_cls=None, length_token=None, tgt_cls=None, span=None):
+def build_input(linker_len, warhead, e3, link_type=None, e3_cls=None, length_token=None, tgt_cls=None, span=None, potency=None,
+                dist=None, ang=None, shape=None):
     """
-    Składa wejście modelu: [L_n] [LINK_x] [SPAN_n] [E3_x] [TGT_x] warhead <SEP> e3.
-    link_type / e3_cls / tgt_cls: None = pomiń token; "AUTO"/"ANY" = token neutralny ('bez wskazania').
+    Składa wejście modelu: [L_n] [LINK_x] [SPAN_n] [E3_x] [TGT_x] [POTENCY_x] [DIST_n] [ANG_x] [SHAPE_x] warhead <SEP> e3.
+    link_type / e3_cls / tgt_cls / potency / dist / ang / shape: None = pomiń token; "AUTO"/"ANY"/"UNK" = token neutralny ('bez wskazania').
+    dist / ang / shape to klucze DIST_TOKENS / ANG_TOKENS / SHAPE_TOKENS (z dist_class / ang_class / shape_class).
     length_token: None -> [L_<linker_len>], "AUTO" -> [L_AUTO].
     span: liczba wiązań między punktami przyłączenia (int) -> [SPAN_n]; None albo "AUTO" -> [SPAN_AUTO] (token zawsze jest w wejściu,
     bo model nie widział w treningu wejść bez niego).
@@ -150,13 +224,21 @@ def build_input(linker_len, warhead, e3, link_type=None, e3_cls=None, length_tok
         parts.append(E3_TOKENS[e3_cls])
     if tgt_cls is not None:
         parts.append(TGT_TOKENS[tgt_cls])
+    if potency is not None:
+        parts.append(POTENCY_TOKENS[potency])
+    if dist is not None:
+        parts.append(DIST_TOKENS[str(dist)])
+    if ang is not None:
+        parts.append(ANG_TOKENS[ang])
+    if shape is not None:
+        parts.append(SHAPE_TOKENS[shape])
     return f"{' '.join(parts)} {warhead} <SEP> {e3}"
 
 
 # ----------------------------------------------------------------------
 # Rozbiór wejścia modelu (odwrotność build_input)
 # ----------------------------------------------------------------------
-_COND_TOKEN = re.compile(r"^\[(L_|LINK_|SPAN_|E3_|TGT_)")
+_COND_TOKEN = re.compile(r"^\[(L_|LINK_|SPAN_|E3_|TGT_|POTENCY_|DIST_|ANG_|SHAPE_)")
 
 
 def split_input(inp):

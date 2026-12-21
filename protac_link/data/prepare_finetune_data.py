@@ -21,7 +21,9 @@ from rdkit.Chem.Scaffolds import MurckoScaffold
 from protac_link.common.chem import mol_or_none, n_dummies, no_stereo, strip_dummies
 from protac_link.common.config import abspath, load_config
 from protac_link.analysis.honest_eval import leakage_lines, leakage_stats, max_similarity
-from protac_link.common.protac_format import build_input, e3_class, linker_span, linker_type, target_class
+from protac_link.common.protac_format import (ang_class, build_input, dist_class, e3_class, linker_span, linker_type, potency_class,
+                                              shape_class, target_class)
+from protac_link.data.linker_geometry import get_geometry
 
 # Strategie splitu: klucz = kolumna grupująca (grupa trafia w całości do jednego zbioru)
 CHEMICAL = {"pair": "key_pair", "linker": "key_linker", "warhead": "key_warhead", "warhead_scaffold": "key_warhead_scaffold"}
@@ -32,9 +34,12 @@ ALL_STRATEGIES = ["random"] + list(ALL_KEYS)
 # Rzadkie atomy (metale itp.) nie występują w pretrainingu, a tokenizer rozbija je na litery.
 ALLOWED_ATOMS = {"H", "B", "C", "N", "O", "F", "Si", "P", "S", "Cl", "Se", "Br", "I"}
 REQUIRED_COLS = ["warhead_smiles", "e3_smiles", "linker_smiles", "protac_smiles"]
-OPTIONAL_COLS = ["target_name", "e3_ligase", "target_uniprot"]
+ACTIVITY_COLS = ["dc50_nm", "dc50_op", "dmax_pct"]       # aktywność degradacji z baz (convert_databases); pusta dla części wierszy
+GEOMETRY_COLS = ["dist_med", "ang_med", "npr1", "npr2"]  # geometria 3D linkera z konformerów samego linkera (data/linker_geometry.py)
+OPTIONAL_COLS = ["target_name", "e3_ligase", "target_uniprot", *ACTIVITY_COLS]
 OUTPUT_COLS = ["input", "target", "protac_smiles", "linker_len", "linker_span", "linker_type", "e3_class", "warhead_type",
-               "target_name", "target_uniprot", "source", "split"]
+               "target_name", "target_uniprot", "source", "split", *ACTIVITY_COLS, "potency",
+               *GEOMETRY_COLS, "dist_class", "ang_class", "shape_class"]
 
 
 def normalize(mol):
@@ -238,6 +243,7 @@ def load_rows(files, min_l, max_l, seen=None):
     """Wiersze (słowniki) ze wszystkich baz, po filtrach i deduplikacji po PROTAC-u (bez stereo).
     seen: zbiór już znanych PROTAC-ów (klucze no_stereo); wiersze, które w nim są, uznajemy za duplikaty (używa tego add_patent_rows)."""
     rows = []
+    by_key = {}      # klucz PROTAC-a -> przyjęty wiersz (żeby duplikat z innej bazy mógł uzupełnić brakujące DC50 / Dmax)
     seen = set() if seen is None else seen
     for path in files:
         print(f"\nPrzetwarzanie bazy: {path}")
@@ -274,6 +280,12 @@ def load_rows(files, min_l, max_l, seen=None):
             key = no_stereo(P)  # deduplikacja po kanonicznym PROTAC-u (bez stereo)
             if key in seen:
                 stats["odrzucone: duplikat"] += 1
+                kept = by_key.get(key)
+                if kept is not None:              # ten sam PROTAC w innej bazie: dopisz pomiary, których brakuje w przyjętym wierszu
+                    if pd.isna(kept["dc50_nm"]) and not pd.isna(r.dc50_nm):
+                        kept["dc50_nm"], kept["dc50_op"] = r.dc50_nm, r.dc50_op
+                    if pd.isna(kept["dmax_pct"]) and not pd.isna(r.dmax_pct):
+                        kept["dmax_pct"] = r.dmax_pct
                 continue
             seen.add(key)
 
@@ -292,7 +304,9 @@ def load_rows(files, min_l, max_l, seen=None):
                 "key_pair": no_stereo(w_m) + "|" + no_stereo(e_m),
                 "key_warhead_scaffold": warhead_scaffold(w_m, no_stereo(w_m)),
                 "key_e3": e3_cls, "patent": getattr(r, "patent", None),
+                "dc50_nm": r.dc50_nm, "dc50_op": r.dc50_op, "dmax_pct": r.dmax_pct,
             })
+            by_key[key] = rows[-1]
             stats["przyjęte"] += 1
         print(" -> " + ", ".join(f"{k}: {v}" for k, v in stats.items()))
     return rows
@@ -377,13 +391,19 @@ def add_patent_rows(final, pcfg, min_l, max_l, seed):
     return pd.concat([final, p], ignore_index=True), stats
 
 
-def build_inputs(final, p_drop, seed, p_all=0.0, use_e3=False, use_tgt=False):
+def build_inputs(final, p_drop, seed, p_all=0.0, use_e3=False, use_tgt=False, use_pot=False, use_geom=(False, False, False), p_steer=0.0):
     """
-    Wejścia modeli. Dropout tokenów tylko w train, dwa mechanizmy:
+    Wejścia modeli. Dropout tokenów tylko w train, trzy mechanizmy:
       p_all  - z tym prawdopodobieństwem WSZYSTKIE tokeny sterujące są neutralne naraz (wejście bez żadnej wskazówki, jak w trybie AUTO);
+      p_steer - z tym prawdopodobieństwem tylko [L_n] [LINK_x] [SPAN_n] (i E3 / cel) są neutralne, a tokeny sterujące potencją i geometrią ([POTENCY_x], [DIST_n],
+               [ANG_x], [SHAPE_x]) zostają z prawdziwymi wartościami. Bez tego trybu sama geometria przy neutralnej długości prawie nigdy nie występowała
+               (szansa ok. p_drop^3), więc model uczył się czytać długość i rozpiętość, a geometrię ignorował (test sterowalności: nachylenie 0);
       p_drop - w pozostałych przykładach każdy token osobno z tym prawdopodobieństwem (wejścia z częścią wskazówek).
     Samo niezależne losowanie nie wystarczało: wejście całkiem bez wskazówek trafiało się w ok. p_drop^3 przykładów.
     use_e3 / use_tgt: czy w ogóle dawać tokeny [E3_x] / [TGT_x] (domyślnie nie; ablacja pokazała, że nic nie wnoszą).
+    use_pot: czy dawać [POTENCY_x] z kolumny `potency` (kubełek DC50; UNK, gdy PROTAC nie ma pomiaru). Dropout zamienia go na [POTENCY_UNK].
+    use_geom: (dist, ang, shape) czy dawać [DIST_n] / [ANG_x] / [SHAPE_x] z kolumn dist_class / ang_class / shape_class (geometria linkera);
+    dropout zamienia je na [DIST_AUTO] / [ANG_AUTO] / [SHAPE_AUTO].
     """
     rng = np.random.default_rng(seed)
     inputs = []                      # wejścia modelu w kolejności wierszy tabeli
@@ -391,12 +411,26 @@ def build_inputs(final, p_drop, seed, p_all=0.0, use_e3=False, use_tgt=False):
         link, length, span = r.linker_type, None, r.linker_span
         e3 = r.e3_class if use_e3 else None
         tgt = r.warhead_type if use_tgt else None
+        pot = r.potency if use_pot else None
+        geom = [r.dist_class if use_geom[0] else None, r.ang_class if use_geom[1] else None, r.shape_class if use_geom[2] else None]
         if r.split == "train":          # val i test zostają z pełnymi tokenami, żeby ocena była porównywalna
-            if rng.random() < p_all:
+            u = rng.random()            # jedno losowanie na wiersz (jak dawniej), więc przy p_steer = 0 dane są identyczne
+            if u < p_all:
+                link, length, span = "AUTO", "AUTO", "AUTO"
+                e3 = "ANY" if use_e3 else None
+                tgt = "ANY" if use_tgt else None
+                pot = "UNK" if use_pot else None
+                geom = ["AUTO" if g is not None else None for g in geom]
+            elif u < p_all + p_steer:   # tryb "same tokeny sterujące": długość / typ / rozpiętość neutralne, potencja i geometria prawdziwe
                 link, length, span = "AUTO", "AUTO", "AUTO"
                 e3 = "ANY" if use_e3 else None
                 tgt = "ANY" if use_tgt else None
             else:
+                if use_pot and rng.random() < p_drop:
+                    pot = "UNK"
+                for k in range(3):
+                    if geom[k] is not None and rng.random() < p_drop:
+                        geom[k] = "AUTO"
                 if rng.random() < p_drop:
                     link = "AUTO"
                 if use_e3 and rng.random() < p_drop:
@@ -407,7 +441,7 @@ def build_inputs(final, p_drop, seed, p_all=0.0, use_e3=False, use_tgt=False):
                     length = "AUTO"
                 if rng.random() < p_drop:
                     span = "AUTO"
-        inputs.append(build_input(r.linker_len, r.warhead, r.e3, link, e3, length, tgt, span))
+        inputs.append(build_input(r.linker_len, r.warhead, r.e3, link, e3, length, tgt, span, pot, *geom))
     return inputs
 
 
@@ -453,6 +487,7 @@ def main():
     cond = d.get("finetune_conditioning", {})
     p_drop = float(d.get("token_dropout", 0.1))     # dropout pojedynczego tokenu sterującego
     p_all = float(d.get("token_dropout_all", 0.25))  # dropout WSZYSTKICH tokenów naraz (wejście bez wskazówek)
+    p_steer = float(d.get("steering_only_fraction", 0.0))   # ułamek wierszy z neutralną długością / typem / rozpiętością, ale z potencją i geometrią
 
     # 1) wczytanie, filtry i deduplikacja baz  2) klucze splitu  3) rzadkie kategorie  4) split  5) tokeny wejścia  6) zapis
     rows = load_rows([abspath(p) for p in d["datasets"]], d.get("min_linker_atoms", 4), d.get("max_linker_atoms", 30))
@@ -484,8 +519,24 @@ def main():
     pcfg = d.get("patents", {})
     if pcfg.get("enabled", False):      # patenty tylko do train, po ustaleniu splitu (val i test zostają takie same jak bez patentów)
         final, _ = add_patent_rows(final, pcfg, d.get("min_linker_atoms", 4), d.get("max_linker_atoms", 30), seed)
+    final["potency"] = [potency_class(v, o) for v, o in zip(final["dc50_nm"], final["dc50_op"])]      # kubełek DC50 (UNK = brak pomiaru)
+    print(f"\nPotencja (DC50): {final['potency'].value_counts().to_dict()}")
+    # Geometria 3D linkera (konformery samego linkera; plik podręczny, liczone tylko brakujące linkery). Kolumny są ZAWSZE w plikach; tokeny w wejściu
+    # tylko po włączeniu use_dist_token / use_angle_token / use_shape_token, a ablacja (warianty plus_*) potrafi je dodać do dowolnych danych.
+    gcfg = d.get("linker_geometry", {})
+    procs = int(d.get("num_proc") or max(1, (os.cpu_count() or 2) - 2))
+    geom = get_geometry(final["target"].tolist(), abspath(gcfg.get("cache", "DATASETS/linker_geometry.csv")), procs)
+    for c in GEOMETRY_COLS:
+        final[c] = final["target"].map(geom[c])
+    final["dist_class"] = [dist_class(v) for v in final["dist_med"]]
+    final["ang_class"] = [ang_class(v) for v in final["ang_med"]]
+    final["shape_class"] = [shape_class(a, b) for a, b in zip(final["npr1"], final["npr2"])]
+    print(f"Geometria linkera: odległość {final['dist_class'].value_counts().head(8).to_dict()}, kąt {final['ang_class'].value_counts().to_dict()}, "
+          f"kształt {final['shape_class'].value_counts().to_dict()}")
+    use_geom = (bool(cond.get("use_dist_token", False)), bool(cond.get("use_angle_token", False)), bool(cond.get("use_shape_token", False)))
     final["input"] = build_inputs(final, p_drop, seed, p_all, bool(cond.get("use_e3_token", False)),
-                                 bool(cond.get("use_target_token", False)))           # składamy wejście modelu (tokeny + warhead <SEP> E3)
+                                 bool(cond.get("use_target_token", False)),
+                                 bool(cond.get("use_potency_token", False)), use_geom, p_steer)   # składamy wejście modelu (tokeny + warhead <SEP> E3)
 
     # --- zapis ---
     os.makedirs(os.path.dirname(out_file), exist_ok=True)
